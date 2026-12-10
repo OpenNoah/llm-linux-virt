@@ -66,12 +66,17 @@ void task_mem(struct seq_file *m, struct mm_struct *mm)
 	SEQ_PUT_DEC("VmPeak:\t", hiwater_vm);
 	SEQ_PUT_DEC(" kB\nVmSize:\t", total_vm);
 	SEQ_PUT_DEC(" kB\nVmLck:\t", mm->locked_vm);
-	SEQ_PUT_DEC(" kB\nVmPin:\t", atomic64_read(&mm->pinned_vm));
+	/* compat26: VmPin, RssAnon/RssFile/RssShmem, VmSwap and the
+	 * hugetlb block are post-2.6.24 additions (see fs/proc/array.c) */
+	if (!proc26_compat)
+		SEQ_PUT_DEC(" kB\nVmPin:\t", atomic64_read(&mm->pinned_vm));
 	SEQ_PUT_DEC(" kB\nVmHWM:\t", hiwater_rss);
 	SEQ_PUT_DEC(" kB\nVmRSS:\t", total_rss);
-	SEQ_PUT_DEC(" kB\nRssAnon:\t", anon);
-	SEQ_PUT_DEC(" kB\nRssFile:\t", file);
-	SEQ_PUT_DEC(" kB\nRssShmem:\t", shmem);
+	if (!proc26_compat) {
+		SEQ_PUT_DEC(" kB\nRssAnon:\t", anon);
+		SEQ_PUT_DEC(" kB\nRssFile:\t", file);
+		SEQ_PUT_DEC(" kB\nRssShmem:\t", shmem);
+	}
 	SEQ_PUT_DEC(" kB\nVmData:\t", mm->data_vm);
 	SEQ_PUT_DEC(" kB\nVmStk:\t", mm->stack_vm);
 	seq_put_decimal_ull_width(m,
@@ -80,9 +85,11 @@ void task_mem(struct seq_file *m, struct mm_struct *mm)
 		    " kB\nVmLib:\t", lib >> 10, 8);
 	seq_put_decimal_ull_width(m,
 		    " kB\nVmPTE:\t", mm_pgtables_bytes(mm) >> 10, 8);
-	SEQ_PUT_DEC(" kB\nVmSwap:\t", swap);
+	if (!proc26_compat)
+		SEQ_PUT_DEC(" kB\nVmSwap:\t", swap);
 	seq_puts(m, " kB\n");
-	hugetlb_report_usage(m, mm);
+	if (!proc26_compat)
+		hugetlb_report_usage(m, mm);
 }
 #undef SEQ_PUT_DEC
 

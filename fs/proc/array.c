@@ -146,6 +146,27 @@ static inline const char *get_task_state(struct task_struct *tsk)
 	return task_state_array[task_state_index(tsk)];
 }
 
+/*
+ * Vendor-2.6.24 /proc/<pid>/status compatibility mode ("compat26=1" on the
+ * command line). The vendor 2.6.24.3 userspace's procps-2.0.7 libproc
+ * (behind `ps`, used by the QPE session helpers) parses status line-wise
+ * and trips on fields mainline added after 2.6.24 - Umask, Ngid, the
+ * VmPin/RssAnon/RssFile/RssShmem/VmSwap lines, the hugetlb block,
+ * CoreDumping/THP/untag/Seccomp - printing "Internal error!" per
+ * unparseable process. Suppressing
+ * exactly those lines restores the 2.6.24 layout the legacy parser was
+ * written against; every remaining line already matches. Off by default;
+ * see ~/qemu-virt/PLAN.md (risk 16).
+ */
+int proc26_compat __ro_after_init;
+
+static int __init proc26_compat_setup(char *arg)
+{
+	proc26_compat = 1;
+	return 0;
+}
+__setup("compat26", proc26_compat_setup);
+
 static inline void task_state(struct seq_file *m, struct pid_namespace *ns,
 				struct pid *pid, struct task_struct *p)
 {
@@ -175,13 +196,14 @@ static inline void task_state(struct seq_file *m, struct pid_namespace *ns,
 	task_unlock(p);
 	rcu_read_unlock();
 
-	if (umask >= 0)
+	if (!proc26_compat && umask >= 0)
 		seq_printf(m, "Umask:\t%#04o\n", umask);
 	seq_puts(m, "State:\t");
 	seq_puts(m, get_task_state(p));
 
 	seq_put_decimal_ull(m, "\nTgid:\t", tgid);
-	seq_put_decimal_ull(m, "\nNgid:\t", ngid);
+	if (!proc26_compat)
+		seq_put_decimal_ull(m, "\nNgid:\t", ngid);
 	seq_put_decimal_ull(m, "\nPid:\t", pid_nr_ns(pid, ns));
 	seq_put_decimal_ull(m, "\nPPid:\t", ppid);
 	seq_put_decimal_ull(m, "\nTracerPid:\t", tpid);
@@ -448,14 +470,17 @@ int proc_pid_status(struct seq_file *m, struct pid_namespace *ns,
 
 	if (mm) {
 		task_mem(m, mm);
-		task_core_dumping(m, task);
-		task_thp_status(m, mm);
-		task_untag_mask(m, mm);
+		if (!proc26_compat) {
+			task_core_dumping(m, task);
+			task_thp_status(m, mm);
+			task_untag_mask(m, mm);
+		}
 		mmput(mm);
 	}
 	task_sig(m, task);
 	task_cap(m, task);
-	task_seccomp(m, task);
+	if (!proc26_compat)
+		task_seccomp(m, task);
 	task_cpus_allowed(m, task);
 	cpuset_task_status_allowed(m, task);
 	task_context_switch_counts(m, task);

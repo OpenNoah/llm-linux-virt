@@ -18,6 +18,11 @@
 struct ctl_table_header;
 struct mempolicy;
 
+/* Vendor-2.6.24 /proc/<pid>/status compatibility mode ("compat26=1" on the
+ * command line); defined in fs/proc/array.c — suppresses the status lines
+ * mainline added after 2.6.24 so procps-2.0.x-style parsers work. */
+extern int proc26_compat;
+
 /*
  * This is not completely implemented yet. The idea is to
  * create an in-memory tree (like the actual /proc filesystem
