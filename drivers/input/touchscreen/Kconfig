@@ -1415,3 +1415,15 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  module will be called himax_hx83112b.
 
 endif
+
+config TOUCHSCREEN_NOAH_JZTS
+	bool "Noah-virt jz-ts touchscreen emulation (vendor TPanel)"
+	depends on INPUT
+	help
+	  Emulates the vendor Ingenic jz-ts touchscreen char device
+	  (/dev/jz-ts: 8-byte ts_event FIFO with PENDOWN/PENUP, fasync,
+	  poll, IOCTL_SET_MSG/SET_NUM) from the emulated USB tablet's
+	  BTN_TOUCH/ABS events, so vendor Qt's TPanel mouse protocol
+	  receives absolute coordinates on noah-virt machines. Protocol
+	  per the vendor 2.6.24 drivers/char/jzchar/jz_ts.c.
+
