@@ -5,7 +5,11 @@
 # Stripped: modules, PCI, MMC, MTD, wireless, IPv6, netfilter, SMP, debugging.
 # Kept: serial console, virtio-mmio (blk/net), USB host+HID+storage, IPv4 net,
 #       simplefb video, goldfish RTC, virtio sound + OSS emulation, ext2/4 + vfat,
-#       CP936 NLS (vendor GBK userspace).
+#       CP936 NLS (vendor GBK userspace), HIGHMEM (RAM above 512M via -m: the
+#       32-bit KSEG0 direct map stops at 512M, so >512M needs ZONE_HIGHMEM +
+#       kmap; safe here — NoahVirt reports DS=0/DA=1/DL=3, i.e. a 1KB dcache
+#       way <= PAGE_SIZE, so the kernel sets no MIPS_CACHE_ALIASES/dc_aliases
+#       and highmem_init() keeps the upper half; QEMU models no caches anyway).
 # Regenerate/verify: make ARCH=mips O=<dir> noah_virt_defconfig olddefconfig
 #
 CONFIG_LOCALVERSION="-noah"
@@ -16,6 +20,7 @@ CONFIG_BLK_DEV_INITRD=y
 CONFIG_EXPERT=y
 # CONFIG_KALLSYMS is not set
 CONFIG_CPU_LITTLE_ENDIAN=y
+CONFIG_HIGHMEM=y
 # CONFIG_MIPS_MT_SMP is not set
 CONFIG_JUMP_LABEL=y
 # CONFIG_COMPAT_BRK is not set
