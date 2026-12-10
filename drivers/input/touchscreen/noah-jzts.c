@@ -137,7 +137,9 @@ static void push_point(void)
 static void jzts_input_event(struct input_handle *handle, unsigned int type,
 			     unsigned int code, int value)
 {
-	if (type == EV_KEY && code == BTN_TOUCH) {
+	/* QEMU's usb-tablet is a mouse-class HID device, so hid-input maps
+	 * its single button to BTN_LEFT rather than BTN_TOUCH; accept both. */
+	if (type == EV_KEY && (code == BTN_TOUCH || code == BTN_LEFT)) {
 		if (value == 1) {
 			/* position arrives with the following abs events */
 			jzts.pen_is_down = 1;
@@ -189,6 +191,13 @@ static void jzts_disconnect(struct input_handle *handle)
 }
 
 static const struct input_device_id jzts_ids[] = {
+	/* Match any USB input device; jzts_connect()'s name filter then
+	 * binds only the emulated tablet. An empty (sentinel-only) table
+	 * matches nothing and the handler would never be connected. */
+	{
+		.flags		= INPUT_DEVICE_ID_MATCH_BUS,
+		.bustype	= BUS_USB,
+	},
 	{ },
 };
 
