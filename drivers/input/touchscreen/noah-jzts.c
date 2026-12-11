@@ -69,6 +69,9 @@ static struct {
 
 static int jzts_minx, jzts_miny, jzts_maxx, jzts_maxy;
 
+/* temporary bring-up debug counters (see TOUCH-INPUT-NOTES) */
+static int jzts_dbg_recs, jzts_dbg_abs, jzts_dbg_btn;
+
 /* evdev touchscreen re-reported from the tablet so the vendor stack's
  * tslib-based mouse handler (QT_QWS_TSLIB) sees a real absolute touch
  * device (BTN_TOUCH + ABS_X/Y/PRESSURE), like the vendor kernel's
@@ -158,6 +161,7 @@ static void push_point(void)
 	};
 
 	event_add(&ev);
+	jzts_dbg_recs++;
 }
 
 /* Vendor-style acquisition: while the pen is down, stream PENDOWN at 100Hz
@@ -179,6 +183,9 @@ static void jzts_input_event(struct input_handle *handle, unsigned int type,
 	if (type == EV_KEY && (code == BTN_TOUCH || code == BTN_LEFT)) {
 		if (value == 1) {
 			jzts.pen_is_down = 1;
+			jzts_dbg_btn++;
+			pr_info("jzts: pen down #%d at (%d,%d)\n",
+				jzts_dbg_btn, jzts.cur_x, jzts.cur_y);
 			mod_timer(&jzts.acq_timer, jiffies + HZ / 100);
 			if (tsdev) {
 				input_report_key(tsdev, BTN_TOUCH, 1);
@@ -190,12 +197,16 @@ static void jzts_input_event(struct input_handle *handle, unsigned int type,
 			struct ts_event ev = { .status = PENUP };
 
 			event_add(&ev);
+			pr_info("jzts: pen up; recs=%d abs=%d last=(%d,%d)\n",
+				jzts_dbg_recs, jzts_dbg_abs,
+				jzts.cur_x, jzts.cur_y);
 			if (tsdev) {
 				input_report_key(tsdev, BTN_TOUCH, 0);
 				input_sync(tsdev);
 			}
 		}
 	} else if (type == EV_ABS && (code == ABS_X || code == ABS_Y)) {
+		jzts_dbg_abs++;
 		if (code == ABS_X)
 			jzts.cur_x = scale_axis(handle, ABS_X, value);
 		else
@@ -315,6 +326,9 @@ static ssize_t jzts_read(struct file *filp, char __user *buf, size_t count,
 	}
 	set_current_state(TASK_RUNNING);
 	remove_wait_queue(&jzts.wait, &wait);
+	if (done)
+		pr_info_ratelimited("jzts: read %zd by pid %d\n",
+				    done, current->pid);
 	return done ? done : err;
 }
 
