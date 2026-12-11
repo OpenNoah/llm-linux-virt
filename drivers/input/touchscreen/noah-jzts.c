@@ -61,12 +61,30 @@ static struct {
 	int minx, miny, maxx, maxy;
 	int pen_is_down;
 	int cur_x, cur_y;
+	struct timer_list acq_timer;	/* 100Hz PENDOWN stream, as vendor */
 } jzts = {
 	.minx = 0, .miny = 0, .maxx = 319, .maxy = 239,
 	.lock = __SPIN_LOCK_UNLOCKED(jzts.lock),
 };
 
 static int jzts_minx, jzts_miny, jzts_maxx, jzts_maxy;
+
+/* evdev touchscreen re-reported from the tablet so the vendor stack's
+ * tslib-based mouse handler (QT_QWS_TSLIB) sees a real absolute touch
+ * device (BTN_TOUCH + ABS_X/Y/PRESSURE), like the vendor kernel's
+ * drivers/input/touchscreen/jz_ts.c. A mouse-class tablet (BTN_LEFT)
+ * is not recognised as a touchscreen by tslib. */
+static struct input_dev *tsdev;
+
+static int to_adc(struct input_handle *handle, int code, int value)
+{
+	struct input_absinfo *ai = &handle->dev->absinfo[code];
+	int span = ai->maximum - ai->minimum;
+
+	if (span <= 0)
+		return 0;
+	return (value - ai->minimum) * 4095 / span;
+}
 
 static void event_add(struct ts_event *event)
 {
@@ -103,7 +121,13 @@ static int event_pull(struct ts_event *event)
 	return ret;
 }
 
-/* tablet abs value -> panel-space coordinate */
+/* Tablet abs value -> panel-space coordinate (0..maxx, 0..maxy).
+ *
+ * NOTE: emitting raw vendor ADC-range coords (0..4095, as the Ingenic
+ * touch controller does) puts the cursor off-screen until a factory
+ * /etc/pointercal maps ADC->screen; with none present we emit panel
+ * pixels so the pointer is visible and 1:1 out of the box. Residual
+ * offset is removed by the in-guest calibration tool. */
 static int scale_axis(struct input_handle *handle, int code, int value)
 {
 	struct input_absinfo *ai = &handle->dev->absinfo[code];
@@ -128,10 +152,24 @@ static void push_point(void)
 		.status = PENDOWN,
 		.x = jzts.cur_x,
 		.y = jzts.cur_y,
-		.pressure = 255,
+		/* vendor Qt drops samples below QT_QWS_TP_PRESSURE_THRESHOLD
+		 * (500); report a full-stick pressure so taps register */
+		.pressure = 1023,
 	};
 
 	event_add(&ev);
+}
+
+/* Vendor-style acquisition: while the pen is down, stream PENDOWN at 100Hz
+ * carrying the latest coords; a single PENUP on release. A lone per-move
+ * PENDOWN is not what the vendor touch stack expects. */
+static void jzts_acq_timer_fn(struct timer_list *t)
+{
+	if (jzts.pen_is_down) {
+		push_point();
+		jzts.acq_timer.expires = jiffies + HZ / 100;
+		add_timer(&jzts.acq_timer);
+	}
 }
 
 static void jzts_input_event(struct input_handle *handle, unsigned int type,
@@ -141,21 +179,34 @@ static void jzts_input_event(struct input_handle *handle, unsigned int type,
 	 * its single button to BTN_LEFT rather than BTN_TOUCH; accept both. */
 	if (type == EV_KEY && (code == BTN_TOUCH || code == BTN_LEFT)) {
 		if (value == 1) {
-			/* position arrives with the following abs events */
 			jzts.pen_is_down = 1;
+			jzts.acq_timer.expires = jiffies + HZ / 100;
+			add_timer(&jzts.acq_timer);
+			if (tsdev) {
+				input_report_key(tsdev, BTN_TOUCH, 1);
+				input_sync(tsdev);
+			}
 		} else if (value == 0 && jzts.pen_is_down) {
 			jzts.pen_is_down = 0;
+			del_timer(&jzts.acq_timer);
 			struct ts_event ev = { .status = PENUP };
 
 			event_add(&ev);
+			if (tsdev) {
+				input_report_key(tsdev, BTN_TOUCH, 0);
+				input_sync(tsdev);
+			}
 		}
-	} else if ((type == EV_ABS) &&
-		   (code == ABS_X || code == ABS_Y) && jzts.pen_is_down) {
+	} else if (type == EV_ABS && (code == ABS_X || code == ABS_Y)) {
 		if (code == ABS_X)
 			jzts.cur_x = scale_axis(handle, ABS_X, value);
 		else
 			jzts.cur_y = scale_axis(handle, ABS_Y, value);
-		push_point();
+		if (tsdev) {
+			input_report_abs(tsdev, code, to_adc(handle, code, value));
+			input_report_abs(tsdev, ABS_PRESSURE, 1023);
+			input_sync(tsdev);
+		}
 	}
 }
 
@@ -214,6 +265,7 @@ static int jzts_open(struct inode *inode, struct file *filp)
 	unsigned long flags;
 
 	filp->private_data = &jzts;
+	pr_info("jzts: open by pid %d\n", current->pid);
 	spin_lock_irqsave(&jzts.lock, flags);
 	jzts.pen_is_down = 0;
 	jzts.next_in = jzts.next_out = jzts.event_count = 0;
@@ -279,10 +331,13 @@ static long jzts_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case IOCTL_SET_MSG:
+		pr_info("jzts: ioctl SET_MSG\n");
 		break;			/* filter: always on here */
 	case IOCTL_SET_NUM:
 		if (copy_from_user(&ch, (void __user *)arg, sizeof(ch)))
 			return -EFAULT;
+		pr_info("jzts: ioctl SET_NUM min=%d,%d max=%d,%d\n",
+			ch.minx, ch.miny, ch.maxx, ch.maxy);
 		jzts.minx = ch.minx;
 		jzts.miny = ch.miny;
 		jzts.maxx = ch.maxx;
@@ -343,14 +398,38 @@ __setup("jzts_miny=", jzts_miny_setup);
 __setup("jzts_maxx=", jzts_maxx_setup);
 __setup("jzts_maxy=", jzts_maxy_setup);
 
+static int jzts_input_dev_register(void)
+{
+	tsdev = input_allocate_device();
+	if (!tsdev)
+		return -ENOMEM;
+	tsdev->name = "noah-jzts-touchscreen";
+	tsdev->phys = "noah-jzts/input0";
+	__set_bit(EV_KEY, tsdev->evbit);
+	__set_bit(EV_ABS, tsdev->evbit);
+	__set_bit(BTN_TOUCH, tsdev->keybit);
+	__set_bit(ABS_X, tsdev->absbit);
+	__set_bit(ABS_Y, tsdev->absbit);
+	__set_bit(ABS_PRESSURE, tsdev->absbit);
+	input_set_abs_params(tsdev, ABS_X, 0, 4095, 0, 0);
+	input_set_abs_params(tsdev, ABS_Y, 0, 4095, 0, 0);
+	input_set_abs_params(tsdev, ABS_PRESSURE, 0, 1023, 0, 0);
+	return input_register_device(tsdev);
+}
+
 static int __init jzts_init(void)
 {
 	int ret;
 
 	init_waitqueue_head(&jzts.wait);
+	timer_setup(&jzts.acq_timer, jzts_acq_timer_fn, 0);
 	ret = input_register_handler(&jzts_handler);
 	if (ret)
 		return ret;
+	/* evdev touchscreen for the tslib-based handler; non-fatal if it
+	 * fails (the char path still works). */
+	if (jzts_input_dev_register())
+		pr_warn("noah-jzts: evdev touchscreen registration failed\n");
 	ret = misc_register(&jzts_misc);
 	if (ret) {
 		input_unregister_handler(&jzts_handler);
