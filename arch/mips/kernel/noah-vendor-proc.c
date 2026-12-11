@@ -87,16 +87,59 @@ static const struct proc_ops udc_proc_ops = {
 	.proc_release	= single_release,
 };
 
+/*
+ * usbfs-shaped /proc/bus/usb/devices view.  Mainline kernels have no
+ * usbfs and procfs cannot be mkdir'd from userspace, so the vendor
+ * runOpie (greps /proc/bus/usb/devices for "Cls=03(HID  ) Sub=01
+ * Prot=02 Driver=usbhid" to pick its mouse protocol) and qpe itself
+ * (same grep for its pointer handling) used to see nothing.  The
+ * initramfs used to synthesize this view with tmpfs/bind-mount
+ * acrobatics; now it is a plain proc entry.  Multi-level proc_mkdir
+ * attaches under the existing "bus" dir, same pattern as
+ * drivers/input/input.c's proc_mkdir("bus/input", NULL).  The lines
+ * describe the device set the noah-virt machine provides (usb-kbd +
+ * usb-tablet, HID boot/mouse protocol lines).
+ */
+static const char *const usb_devices_lines[] = {
+	"I:  If#=00 Alt=00 Cls=03(HID  ) Sub=01 Prot=01 Driver=usbhid\n",
+	"I:  If#=00 Alt=00 Cls=03(HID  ) Sub=01 Prot=00 Driver=usbhid\n",
+	"I:  If#=00 Alt=00 Cls=03(HID  ) Sub=01 Prot=02 Driver=usbhid\n",
+};
+
+static int usb_devices_show(struct seq_file *m, void *v)
+{
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(usb_devices_lines); i++)
+		seq_puts(m, usb_devices_lines[i]);
+	return 0;
+}
+
+static int usb_devices_open(struct inode *ino, struct file *file)
+{
+	return single_open(file, usb_devices_show, NULL);
+}
+
+static const struct proc_ops usb_devices_proc_ops = {
+	.proc_open	= usb_devices_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
 static int __init noah_vendor_proc_init(void)
 {
 	struct proc_dir_entry *hal = proc_mkdir("hal", NULL);
 	struct proc_dir_entry *jz = proc_mkdir("jz", NULL);
+	struct proc_dir_entry *usb = proc_mkdir("bus/usb", NULL);
 
-	if (!hal || !jz)
+	if (!hal || !jz || !usb)
 		return -ENOMEM;
 	if (!proc_create("battery", 0644, hal, &hal_battery_proc_ops))
 		return -ENOMEM;
 	if (!proc_create("udc", 0444, jz, &udc_proc_ops))
+		return -ENOMEM;
+	if (!proc_create("devices", 0444, usb, &usb_devices_proc_ops))
 		return -ENOMEM;
 	pr_info("noah-vendor-proc: /proc/hal/battery + /proc/jz/udc up "
 		"(battery default %d%%)\n", hal_battery_value);
