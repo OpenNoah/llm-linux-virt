@@ -167,8 +167,7 @@ static void jzts_acq_timer_fn(struct timer_list *t)
 {
 	if (jzts.pen_is_down) {
 		push_point();
-		jzts.acq_timer.expires = jiffies + HZ / 100;
-		add_timer(&jzts.acq_timer);
+		mod_timer(&jzts.acq_timer, jiffies + HZ / 100);
 	}
 }
 
@@ -180,15 +179,14 @@ static void jzts_input_event(struct input_handle *handle, unsigned int type,
 	if (type == EV_KEY && (code == BTN_TOUCH || code == BTN_LEFT)) {
 		if (value == 1) {
 			jzts.pen_is_down = 1;
-			jzts.acq_timer.expires = jiffies + HZ / 100;
-			add_timer(&jzts.acq_timer);
+			mod_timer(&jzts.acq_timer, jiffies + HZ / 100);
 			if (tsdev) {
 				input_report_key(tsdev, BTN_TOUCH, 1);
 				input_sync(tsdev);
 			}
 		} else if (value == 0 && jzts.pen_is_down) {
 			jzts.pen_is_down = 0;
-			del_timer(&jzts.acq_timer);
+			timer_delete(&jzts.acq_timer);
 			struct ts_event ev = { .status = PENUP };
 
 			event_add(&ev);
