@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config SND_NOAH_AUDIO
+	tristate "Noah (noah-virt) virtio-sound audio driver"
+	depends on VIRTIO
+	select SND_PCM
+	help
+	  Self-contained ALSA playback driver for the virtio-sound device
+	  of the noah-virt machine. Replaces the generic sound/virtio
+	  glue with small periods and a free-running drain so short
+	  bursts (UI click ticks) play at write time.

@@ -98,6 +98,7 @@ source "sound/synth/Kconfig"
 source "sound/xen/Kconfig"
 
 source "sound/virtio/Kconfig"
+source "sound/noah/Kconfig"
 
 endif # SND
 
