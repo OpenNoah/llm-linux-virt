@@ -361,6 +361,7 @@ static void virtsnd_remove(struct virtio_device *vdev)
 		struct virtio_pcm_substream *vss = &snd->substreams[i];
 
 		cancel_work_sync(&vss->elapsed_period);
+		cancel_delayed_work_sync(&vss->kick_period);
 		virtsnd_pcm_msg_free(vss);
 	}
 
@@ -388,6 +389,7 @@ static int virtsnd_freeze(struct virtio_device *vdev)
 
 	for (i = 0; i < snd->nsubstreams; ++i)
 		cancel_work_sync(&snd->substreams[i].elapsed_period);
+		cancel_delayed_work_sync(&snd->substreams[i].kick_period);
 
 	kfree(snd->event_msgs);
 	snd->event_msgs = NULL;

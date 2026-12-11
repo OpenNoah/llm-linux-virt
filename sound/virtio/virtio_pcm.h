@@ -50,6 +50,8 @@ struct virtio_pcm_substream {
 	struct snd_pcm_indirect pcm_indirect;
 	struct snd_pcm_hardware hw;
 	struct work_struct elapsed_period;
+	/* free-running kick while the stream runs (see .c) */
+	struct delayed_work kick_period;
 	spinlock_t lock;
 	size_t buffer_bytes;
 	size_t hw_ptr;

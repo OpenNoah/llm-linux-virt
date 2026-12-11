@@ -353,7 +353,14 @@ static int virtsnd_pcm_trigger(struct snd_pcm_substream *substream, int command)
 			return -ENOMEM;
 		}
 
-		return virtsnd_ctl_msg_send_sync(snd, msg);
+		rc = virtsnd_ctl_msg_send_sync(snd, msg);
+		if (!rc) {
+		    /* bootstrap the transfer chain immediately */
+		    queue_delayed_work(system_power_efficient_wq,
+		                &vss->kick_period,
+		                msecs_to_jiffies(5));
+		}
+		return rc;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 		vss->suspended = true;
 		fallthrough;
@@ -361,6 +368,7 @@ static int virtsnd_pcm_trigger(struct snd_pcm_substream *substream, int command)
 		vss->stopped = true;
 		fallthrough;
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		cancel_delayed_work_sync(&vss->kick_period);
 		scoped_guard(spinlock_irqsave, &vss->lock) {
 			vss->xfer_enabled = false;
 		}
@@ -395,6 +403,7 @@ static int virtsnd_pcm_sync_stop(struct snd_pcm_substream *substream)
 	int rc;
 
 	cancel_work_sync(&vss->elapsed_period);
+	cancel_delayed_work_sync(&vss->kick_period);
 
 	if (!vss->stopped)
 		return 0;
