@@ -314,29 +314,6 @@ static void virtsnd_pcm_period_elapsed(struct work_struct *work)
 	snd_pcm_period_elapsed(vss->substream);
 }
 
-/*
- * Free-running kick: the transfer chain (elapsed_period ->
- * snd_pcm_period_elapsed -> ops->ack -> msg submit) is bootstrapped
- * only by device message completions, so writes that arrive while the
- * chain is idle (short bursts such as UI click ticks) would sit in the
- * ring until the next session kicks it. While the stream runs, kick
- * period-elapsed every 10 ms so pending ring data is transferred
- * promptly instead of waiting for the next START.
- */
-static void virtsnd_pcm_kick_period(struct work_struct *work)
-{
-	struct virtio_pcm_substream *vss =
-		container_of(to_delayed_work(work),
-			     struct virtio_pcm_substream, kick_period);
-
-	if (!vss->xfer_enabled || vss->stopped)
-		return;
-
-	snd_pcm_period_elapsed(vss->substream);
-	queue_delayed_work(system_power_efficient_wq, &vss->kick_period,
-			   msecs_to_jiffies(10));
-}
-
 /**
  * virtsnd_pcm_parse_cfg() - Parse the stream configuration.
  * @snd: VirtIO sound device.
@@ -374,7 +351,6 @@ int virtsnd_pcm_parse_cfg(struct virtio_snd *snd)
 		vss->snd = snd;
 		vss->sid = i;
 		INIT_WORK(&vss->elapsed_period, virtsnd_pcm_period_elapsed);
-		INIT_DELAYED_WORK(&vss->kick_period, virtsnd_pcm_kick_period);
 		init_waitqueue_head(&vss->msg_empty);
 		spin_lock_init(&vss->lock);
 	}
