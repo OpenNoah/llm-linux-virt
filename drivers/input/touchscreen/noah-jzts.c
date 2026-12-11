@@ -72,22 +72,15 @@ static int jzts_minx, jzts_miny, jzts_maxx, jzts_maxy;
 /* temporary bring-up debug counters (see TOUCH-INPUT-NOTES) */
 static int jzts_dbg_recs, jzts_dbg_abs, jzts_dbg_btn;
 
-/* evdev touchscreen re-reported from the tablet so the vendor stack's
- * tslib-based mouse handler (QT_QWS_TSLIB) sees a real absolute touch
- * device (BTN_TOUCH + ABS_X/Y/PRESSURE), like the vendor kernel's
- * drivers/input/touchscreen/jz_ts.c. A mouse-class tablet (BTN_LEFT)
- * is not recognised as a touchscreen by tslib. */
-static struct input_dev *tsdev;
-
-static int to_adc(struct input_handle *handle, int code, int value)
-{
-	struct input_absinfo *ai = &handle->dev->absinfo[code];
-	int span = ai->maximum - ai->minimum;
-
-	if (span <= 0)
-		return 0;
-	return (value - ai->minimum) * 4095 / span;
-}
+/* NOTE: no evdev touchscreen is re-reported from the tablet. It was
+ * added for a tslib-based mouse handler that turned out not to exist
+ * in the vendor libqte (TPanel goes to QNP1000TPanelHandlerPrivate,
+ * which reads this char device). Worse, registering it stole
+ * /dev/input/event0, which the vendor runOpie hardcodes as
+ * QWS_KEYBOARD=TTY:/dev/input/event0: the TTY keyboard handler then
+ * read our BTN_TOUCH/ABS events as key events (ABS_Y has code 1 ==
+ * KEY_ESC with no matching keyup), latching Escape down and making
+ * every launched app close itself. Keep this driver char-device-only. */
 
 static void event_add(struct ts_event *event)
 {
@@ -187,10 +180,6 @@ static void jzts_input_event(struct input_handle *handle, unsigned int type,
 			pr_info("jzts: pen down #%d at (%d,%d)\n",
 				jzts_dbg_btn, jzts.cur_x, jzts.cur_y);
 			mod_timer(&jzts.acq_timer, jiffies + HZ / 100);
-			if (tsdev) {
-				input_report_key(tsdev, BTN_TOUCH, 1);
-				input_sync(tsdev);
-			}
 		} else if (value == 0 && jzts.pen_is_down) {
 			jzts.pen_is_down = 0;
 			timer_delete(&jzts.acq_timer);
@@ -200,10 +189,6 @@ static void jzts_input_event(struct input_handle *handle, unsigned int type,
 			pr_info("jzts: pen up; recs=%d abs=%d last=(%d,%d)\n",
 				jzts_dbg_recs, jzts_dbg_abs,
 				jzts.cur_x, jzts.cur_y);
-			if (tsdev) {
-				input_report_key(tsdev, BTN_TOUCH, 0);
-				input_sync(tsdev);
-			}
 		}
 	} else if (type == EV_ABS && (code == ABS_X || code == ABS_Y)) {
 		jzts_dbg_abs++;
@@ -211,11 +196,6 @@ static void jzts_input_event(struct input_handle *handle, unsigned int type,
 			jzts.cur_x = scale_axis(handle, ABS_X, value);
 		else
 			jzts.cur_y = scale_axis(handle, ABS_Y, value);
-		if (tsdev) {
-			input_report_abs(tsdev, code, to_adc(handle, code, value));
-			input_report_abs(tsdev, ABS_PRESSURE, 1023);
-			input_sync(tsdev);
-		}
 	}
 }
 
@@ -410,25 +390,6 @@ __setup("jzts_miny=", jzts_miny_setup);
 __setup("jzts_maxx=", jzts_maxx_setup);
 __setup("jzts_maxy=", jzts_maxy_setup);
 
-static int jzts_input_dev_register(void)
-{
-	tsdev = input_allocate_device();
-	if (!tsdev)
-		return -ENOMEM;
-	tsdev->name = "noah-jzts-touchscreen";
-	tsdev->phys = "noah-jzts/input0";
-	__set_bit(EV_KEY, tsdev->evbit);
-	__set_bit(EV_ABS, tsdev->evbit);
-	__set_bit(BTN_TOUCH, tsdev->keybit);
-	__set_bit(ABS_X, tsdev->absbit);
-	__set_bit(ABS_Y, tsdev->absbit);
-	__set_bit(ABS_PRESSURE, tsdev->absbit);
-	input_set_abs_params(tsdev, ABS_X, 0, 4095, 0, 0);
-	input_set_abs_params(tsdev, ABS_Y, 0, 4095, 0, 0);
-	input_set_abs_params(tsdev, ABS_PRESSURE, 0, 1023, 0, 0);
-	return input_register_device(tsdev);
-}
-
 static int __init jzts_init(void)
 {
 	int ret;
@@ -438,10 +399,6 @@ static int __init jzts_init(void)
 	ret = input_register_handler(&jzts_handler);
 	if (ret)
 		return ret;
-	/* evdev touchscreen for the tslib-based handler; non-fatal if it
-	 * fails (the char path still works). */
-	if (jzts_input_dev_register())
-		pr_warn("noah-jzts: evdev touchscreen registration failed\n");
 	ret = misc_register(&jzts_misc);
 	if (ret) {
 		input_unregister_handler(&jzts_handler);
