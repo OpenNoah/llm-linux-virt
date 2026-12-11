@@ -53,6 +53,11 @@ CONFIG_SERIAL_OF_PLATFORM=y
 # CONFIG_HWMON is not set
 CONFIG_FB=y
 CONFIG_FB_SIMPLE=y
+# Framebuffer console: vendor-parity boot cursor on the panel (the vendor
+# kernel prints "Console: switching to colour frame buffer device" and shows
+# an fbcon cursor during boot; ours had no video console at all).
+CONFIG_VT=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
 CONFIG_SOUND=y
 CONFIG_SND=y
 CONFIG_SND_OSSEMUL=y
