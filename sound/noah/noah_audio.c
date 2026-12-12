@@ -121,7 +121,6 @@ static void noah_ctl_complete(struct virtqueue *vq)
 	struct noah_ctlmsg *m;
 	struct virtio_snd_hdr *hdr;
 
-	pr_info("noah: ctl_complete\n");
 	while ((token = virtqueue_get_buf(vq, &len))) {
 		m = token;
 		hdr = (struct virtio_snd_hdr *)(m->mem + m->resp_off);
@@ -165,12 +164,16 @@ static int noah_ctl(struct noah_snd *n, const void *req, size_t req_len,
 	if (rc)
 		goto err;
 	if (notified)
-		virtqueue_kick(n->ctlq);
+		/*
+		 * virtqueue_notify(), not virtqueue_kick(): the latter
+		 * re-runs kick_prepare(), and prepare is one-shot (it
+		 * clears num_added), so the re-check always says "no
+		 * kick needed" and the notification is silently lost.
+		 */
+		virtqueue_notify(n->ctlq);
 
 	if (!wait_for_completion_timeout(&m->done, msecs_to_jiffies(1000))) {
 		rc = -ETIMEDOUT;
-		pr_info("noah: ctl timeout code=%04x\n",
-			*(unsigned int *)(m->mem + m->resp_off));
 		goto err;
 	}
 	rc = m->rc;
@@ -189,7 +192,6 @@ static void noah_tx_complete(struct virtqueue *vq)
 	struct noah_snd *n;
 	unsigned long flags;
 
-	pr_info("noah: tx_complete\n");
 	while ((token = virtqueue_get_buf(vq, &len))) {
 		tb = token;
 		n = tb->n;
@@ -260,15 +262,8 @@ static void noah_drain_work(struct work_struct *work)
 		off = (off + chunk) % n->buffer_bytes;
 	}
 	spin_unlock_irqrestore(&n->lock, flags);
-	{
-		static unsigned int drains;
-		if (drains < 20 || (drains++ % 100) == 0)
-			pr_info("noah: drain pending=%u hw=%u app=%u\n",
-				pending, n->hw_bytes,
-				runtime->control->appl_ptr);
-	}
 	if (notified)
-		virtqueue_kick(n->txq);
+		virtqueue_notify(n->txq); /* see noah_ctl(): one-shot prepare */
 	queue_delayed_work(system_power_efficient_wq, &n->drain,
 			   msecs_to_jiffies(NOAH_DRAIN_MS));
 }
@@ -314,16 +309,36 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	if (!n)
 		return -ENODEV;
 	struct virtio_snd_pcm_set_params sp;
-	int rc, idx, out;
+	int rc, idx, out, width;
+	__u8 fmt;
 
-	if (params_format(params) != SNDRV_PCM_FMTBIT_S16_LE)
+	/*
+	 * The vendor stack plays 8-bit audio (UI ticks/jingles);
+	 * map the ALSA format to the virtio one and size frames
+	 * accordingly.
+	 */
+	switch (params_format(params)) {
+	case SNDRV_PCM_FMTBIT_S16_LE:
+		fmt = VIRTIO_SND_PCM_FMT_S16;
+		width = 2;
+		break;
+	case SNDRV_PCM_FMTBIT_U8:
+		fmt = VIRTIO_SND_PCM_FMT_U8;
+		width = 1;
+		break;
+	case SNDRV_PCM_FMTBIT_S8:
+		fmt = VIRTIO_SND_PCM_FMT_S8;
+		width = 1;
+		break;
+	default:
 		return -EINVAL;
+	}
 	idx = noah_rate_idx(params_rate(params));
 	if (idx < 0)
 		return -EINVAL;
 
 	n->channels = params_channels(params);
-	n->frame_bytes = 2 * n->channels;
+	n->frame_bytes = width * n->channels;
 	n->rate = params_rate(params);
 	n->period_bytes = (n->rate * NOAH_PERIOD_MS / 1000) * n->frame_bytes;
 	if (!n->period_bytes || n->period_bytes > NOAH_PERIOD_MAX)
@@ -340,11 +355,9 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	sp.buffer_bytes = cpu_to_le32(n->buffer_bytes);
 	sp.period_bytes = cpu_to_le32(n->period_bytes);
 	sp.channels = (__u8)n->channels;
-	sp.format = (__u8)VIRTIO_SND_PCM_FMT_S16;
+	sp.format = fmt;
 	sp.rate = (__u8)idx;
 	rc = noah_ctl(n, &sp, sizeof(sp), sizeof(struct virtio_snd_hdr), &out);
-	pr_info("noah: hw_params rate=%u ch=%u period=%u ctl=%d\n",
-		n->rate, n->channels, n->period_bytes, out);
 	if (rc)
 		snd_pcm_lib_free_pages(substream);
 	return rc;
@@ -369,7 +382,6 @@ static int noah_prepare(struct snd_pcm_substream *substream)
 	p.stream_id = cpu_to_le32(n->stream_id);
 	n->hw_bytes = 0;
 	rc = noah_ctl(n, &p, sizeof(p), sizeof(struct virtio_snd_hdr), &out);
-	pr_info("noah: prepare ctl=%d\n", out);
 	return rc;
 }
 
@@ -391,11 +403,9 @@ static int noah_trigger(struct snd_pcm_substream *substream, int cmd)
 		p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_START);
 		rc = noah_ctl(n, &p, sizeof(p),
 			      sizeof(struct virtio_snd_hdr), &out);
-		pr_info("noah: trigger START ctl=%d\n", out);
 		if (rc)
 			return rc;
 		n->running = true;
-		pr_info("noah: trigger START ok, draining\n");
 		queue_delayed_work(system_power_efficient_wq, &n->drain,
 				   msecs_to_jiffies(NOAH_DRAIN_MS));
 		return 0;
@@ -467,6 +477,10 @@ static int noah_probe(struct virtio_device *vdev)
 		n->substream = &pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream[0];
 		n->substream->private_data = n;
 		snd_pcm_set_ops(pcm, 0, &noah_ops);
+		/* dynamic buffers: hw_params allocates via the core
+		 * (same setup as sound/virtio) */
+		snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC,
+					       NULL, 0, 0);
 	}
 
 	/* constraints: S16_LE, 1-2 channels, 8-48 kHz */
@@ -476,7 +490,8 @@ static int noah_probe(struct virtio_device *vdev)
 		     SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR;
 	n->hw.channels_min = 1;
 	n->hw.channels_max = 2;
-	n->hw.formats = SNDRV_PCM_FMTBIT_S16_LE;
+	n->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_U8 |
+		SNDRV_PCM_FMTBIT_S8;
 	n->hw.rates = SNDRV_PCM_RATE_CONTINUOUS;
 	n->hw.rate_min = 8000;
 	n->hw.rate_max = 48000;

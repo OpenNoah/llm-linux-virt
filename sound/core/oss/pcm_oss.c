@@ -866,7 +866,7 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 	sparams = kmalloc_obj(*sparams);
 	if (!sw_params || !params || !sparams) {
 		err = -ENOMEM;
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	}
 
 	if (atomic_read(&substream->mmap_count))
@@ -889,17 +889,17 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 	if (err < 0) {
 		pcm_dbg(substream->pcm, "No usable accesses\n");
 		err = -EINVAL;
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	}
 
 	err = choose_rate(substream, sparams, runtime->oss.rate);
 	if (err < 0)
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	err = snd_pcm_hw_param_near(substream, sparams,
 				    SNDRV_PCM_HW_PARAM_CHANNELS,
 				    runtime->oss.channels, NULL);
 	if (err < 0)
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 
 	format = snd_pcm_oss_format_from(runtime->oss.format);
 
@@ -918,12 +918,12 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 		}
 		pcm_dbg(substream->pcm, "Cannot find a format!!!\n");
 		err = -EINVAL;
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	}
  format_found:
 	err = _snd_pcm_hw_param_set(sparams, SNDRV_PCM_HW_PARAM_FORMAT, sformat, 0);
 	if (err < 0)
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 
 	if (direct) {
 		memcpy(params, sparams, sizeof(*params));
@@ -950,24 +950,24 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 
 	err = snd_pcm_oss_period_size(substream, params, sparams);
 	if (err < 0)
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 
 	n = snd_pcm_plug_slave_size(substream, runtime->oss.period_bytes / oss_frame_size);
 	err = snd_pcm_hw_param_near(substream, sparams, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, n, NULL);
 	if (err < 0)
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 
 	err = snd_pcm_hw_param_near(substream, sparams, SNDRV_PCM_HW_PARAM_PERIODS,
 				     runtime->oss.periods, NULL);
 	if (err < 0)
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 
 	snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_DROP, NULL);
 
 	err = snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_HW_PARAMS, sparams);
 	if (err < 0) {
 		pcm_dbg(substream->pcm, "HW_PARAMS failed: %i\n", err);
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	}
 
 #ifdef CONFIG_SND_PCM_OSS_PLUGINS
@@ -978,7 +978,7 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 		if (err < 0) {
 			pcm_dbg(substream->pcm,
 				"snd_pcm_plug_format_plugins failed: %i\n", err);
-			do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+			goto failure;
 		}
 		if (runtime->oss.plugin_first) {
 			struct snd_pcm_plugin *plugin;
@@ -986,7 +986,7 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 			if (err < 0) {
 				pcm_dbg(substream->pcm,
 					"snd_pcm_plugin_build_io failed: %i\n", err);
-				do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+				goto failure;
 			}
 			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 				err = snd_pcm_plugin_append(plugin);
@@ -994,7 +994,7 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 				err = snd_pcm_plugin_insert(plugin);
 			}
 			if (err < 0)
-				do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+				goto failure;
 		}
 	}
 #endif
@@ -1029,27 +1029,27 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 	err = snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_SW_PARAMS, sw_params);
 	if (err < 0) {
 		pcm_dbg(substream->pcm, "SW_PARAMS failed: %i\n", err);
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	}
 
 	runtime->oss.periods = params_periods(sparams);
 	oss_period_size = snd_pcm_plug_client_size(substream, params_period_size(sparams));
 	if (oss_period_size < 0) {
 		err = -EINVAL;
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	}
 #ifdef CONFIG_SND_PCM_OSS_PLUGINS
 	if (runtime->oss.plugin_first) {
 		err = snd_pcm_plug_alloc(substream, oss_period_size);
 		if (err < 0)
-			do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+			goto failure;
 	}
 #endif
 	oss_period_size = array_size(oss_period_size, oss_frame_size);
 	oss_buffer_size = array_size(oss_period_size, runtime->oss.periods);
 	if (oss_buffer_size <= 0) {
 		err = -EINVAL;
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	}
 
 	runtime->oss.period_bytes = oss_period_size;
@@ -1070,7 +1070,7 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 	runtime->oss.buffer = kvzalloc(runtime->oss.period_bytes, GFP_KERNEL);
 	if (!runtime->oss.buffer) {
 		err = -ENOMEM;
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 	}
 
 	runtime->oss.params = 0;
@@ -1078,7 +1078,7 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
 	runtime->oss.buffer_used = 0;
 	err = snd_pcm_runtime_buffer_set_silence(runtime);
 	if (err < 0)
-		do { pr_info("oss-cp: fail@%d err=%d\n", __LINE__, err); } while (0); goto failure;
+		goto failure;
 
 	runtime->oss.period_frames = snd_pcm_alsa_frames(substream, oss_period_size);
 
@@ -1419,14 +1419,7 @@ static ssize_t snd_pcm_oss_write1(struct snd_pcm_substream *substream, const cha
 		tmp = snd_pcm_oss_make_ready_locked(substream);
 		if (tmp < 0)
 			goto err;
-		{
-		static unsigned int w1;
-		if (w1 < 12 || (w1++ % 500) == 0)
-			pr_info("oss-w1: bytes=%zu period=%u used=%u state=%d\n",
-				bytes, runtime->oss.period_bytes,
-				runtime->oss.buffer_used, runtime->state);
-	}
-	if (bytes < runtime->oss.period_bytes || runtime->oss.buffer_used > 0) {
+		if (bytes < runtime->oss.period_bytes || runtime->oss.buffer_used > 0) {
 			tmp = bytes;
 			if (tmp + runtime->oss.buffer_used > runtime->oss.period_bytes)
 				tmp = runtime->oss.period_bytes - runtime->oss.buffer_used;
@@ -1441,6 +1434,13 @@ static ssize_t snd_pcm_oss_write1(struct snd_pcm_substream *substream, const cha
 			bytes -= tmp;
 			xfer += tmp;
 			if (substream->oss.setup.partialfrag ||
+			    /*
+			     * Forward sub-period writes while the stream
+			     * runs: the vendor stack's UI click ticks are
+			     * smaller than one period, and holding them
+			     * in the OSS ring only until the next write
+			     * or close made every tick play seconds late.
+			     */
 			    snd_pcm_running(substream) ||
 			    runtime->oss.buffer_used == runtime->oss.period_bytes) {
 				tmp = snd_pcm_oss_write2(substream, runtime->oss.buffer + runtime->oss.period_ptr, 
@@ -1537,14 +1537,7 @@ static ssize_t snd_pcm_oss_read1(struct snd_pcm_substream *substream, char __use
 		tmp = snd_pcm_oss_make_ready_locked(substream);
 		if (tmp < 0)
 			goto err;
-		{
-		static unsigned int w1;
-		if (w1 < 12 || (w1++ % 500) == 0)
-			pr_info("oss-w1: bytes=%zu period=%u used=%u state=%d\n",
-				bytes, runtime->oss.period_bytes,
-				runtime->oss.buffer_used, runtime->state);
-	}
-	if (bytes < runtime->oss.period_bytes || runtime->oss.buffer_used > 0) {
+		if (bytes < runtime->oss.period_bytes || runtime->oss.buffer_used > 0) {
 			if (runtime->oss.buffer_used == 0) {
 				tmp = snd_pcm_oss_read2(substream, runtime->oss.buffer, runtime->oss.period_bytes, 1);
 				if (tmp <= 0)
@@ -1695,22 +1688,8 @@ static int snd_pcm_oss_sync(struct snd_pcm_oss_file *pcm_oss_file)
 			return -ERESTARTSYS;
 		}
 		err = snd_pcm_oss_make_ready_locked(substream);
-		pr_info("oss-sync: make_ready err=%d\n", err);
-		if (err < 0) {
-			/*
-			 * The vendor stack issues SNDCTL_DSP_SYNC right
-			 * after open, before any parameters are set;
-			 * there is nothing to drain yet — tolerate the
-			 * failure instead of aborting the session.
-			 */
-			if (!runtime->oss.params) {
-				pr_info("oss-sync: pre-params sync, "
-					"tolerating %d\n", err);
-				err = 0;
-			} else {
-				goto unlock;
-			}
-		}
+		if (err < 0)
+			goto unlock;
 		format = snd_pcm_oss_format_from(runtime->oss.format);
 		width = snd_pcm_format_physical_width(format);
 		if (runtime->oss.buffer_used > 0) {
@@ -1737,19 +1716,6 @@ static int snd_pcm_oss_sync(struct snd_pcm_oss_file *pcm_oss_file)
 				goto unlock;
 		}
 		/*
-		 * A sync on a stream that was never started has nothing
-		 * to drain: the vendor stack issues SNDCTL_DSP_SYNC right
-		 * after open; treat it as a no-op instead of failing the
-		 * session (drain rejects the OPEN state).
-		 */
-		if (runtime->state == SNDRV_PCM_STATE_OPEN) {
-			pr_info("oss-sync: open-state sync, no-op\n");
-			runtime->oss.prepare = 1;
-			mutex_unlock(&runtime->oss.params_lock);
-			atomic_dec(&runtime->oss.rw_ref);
-			goto skip_drain;
-		}
-		/*
 		 * The ALSA's period might be a bit large than OSS one.
 		 * Fill the remain portion of ALSA period with zeros.
 		 */
@@ -1774,15 +1740,11 @@ unlock:
 		substream->f_flags &= ~O_NONBLOCK;
 		err = snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_DRAIN, NULL);
 		substream->f_flags = saved_f_flags;
-		pr_info("oss-sync: drain err=%d state=%d\n", err,
-			runtime->state);
 		if (err < 0)
 			return err;
 		mutex_lock(&runtime->oss.params_lock);
 		runtime->oss.prepare = 1;
 		mutex_unlock(&runtime->oss.params_lock);
-      skip_drain:
-		;
 	}
 
 	substream = pcm_oss_file->streams[SNDRV_PCM_STREAM_CAPTURE];
