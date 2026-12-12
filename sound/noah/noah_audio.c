@@ -73,7 +73,9 @@ struct noah_snd {
 
 	spinlock_t lock;
 	bool running;
-	u32 hw_bytes;		/* bytes consumed by the device (wrapped) */
+	u32 played_off;		/* device-consumed ring offset (wrapped) */
+	u32 sub_total;		/* bytes submitted, wrap-safe diff basis */
+	u32 sub_off;		/* submitted ring offset (wrapped) */
 	u32 buffer_bytes, period_bytes;
 	unsigned int rate, channels, frame_bytes;
 	u32 stream_id;
@@ -197,9 +199,9 @@ static void noah_tx_complete(struct virtqueue *vq)
 		n = tb->n;
 		spin_lock_irqsave(&n->lock, flags);
 		tb->inflight = false;
-		n->hw_bytes += tb->payload_len;
-		if (n->buffer_bytes && n->hw_bytes >= n->buffer_bytes)
-			n->hw_bytes -= n->buffer_bytes;
+		n->played_off += tb->payload_len;
+		if (n->played_off >= n->buffer_bytes)
+			n->played_off -= n->buffer_bytes;
 		spin_unlock_irqrestore(&n->lock, flags);
 		snd_pcm_period_elapsed(n->substream);
 		queue_delayed_work(system_power_efficient_wq, &n->drain, 0);
@@ -218,7 +220,7 @@ static void noah_drain_work(struct work_struct *work)
 	struct noah_snd *n = container_of(dw, struct noah_snd, drain);
 	struct snd_pcm_runtime *runtime;
 	unsigned long flags;
-	u32 app_bytes, pending, off, chunk;
+	u32 app_bytes, pending, off, chunk, inflight, sd;
 	unsigned int i;
 	bool notified = false;
 	int rc;
@@ -231,8 +233,44 @@ static void noah_drain_work(struct work_struct *work)
 
 	spin_lock_irqsave(&n->lock, flags);
 	app_bytes = runtime->control->appl_ptr * n->frame_bytes;
-	pending = (app_bytes - n->hw_bytes) & (n->buffer_bytes - 1);
-	off = n->hw_bytes;
+	/*
+	 * Classic wrapped-counter ring: the counters wrap, and the
+	 * producer never fills the ring completely (one slot is left
+	 * unfilled), so a full ring is never confused with an empty
+	 * one. Pending is a plain wrap-safe unsigned diff; in-flight
+	 * is the signed offset diff. Staging from the submitted
+	 * position keeps inflight regions from being resent.
+	 */
+	{
+		static int ringdump;
+		u32 o;
+		if (!ringdump++) {
+			u32 c;
+			for (c = 0; (c + 1) * n->period_bytes <=
+				     n->buffer_bytes; c++) {
+				pr_info("noah-ringchunk %u: %08pxH\n", c,
+					runtime->dma_area +
+					c * n->period_bytes);
+			}
+		}
+	}
+	sd = (s32)n->sub_off - (s32)n->played_off;
+	if (sd < 0)
+		sd += n->buffer_bytes;
+	inflight = (u32)sd;
+	pending = app_bytes - n->sub_total;
+	if (pending > n->buffer_bytes - inflight - 1)
+		pending = n->buffer_bytes - inflight - 1;
+	if (!pending) {
+		spin_unlock_irqrestore(&n->lock, flags);
+		queue_delayed_work(system_power_efficient_wq, &n->drain,
+				   msecs_to_jiffies(NOAH_DRAIN_MS));
+		return;
+	}
+	off = n->sub_off;
+	pr_info("noah-dbg: drain app=%u hw=%u pend=%u buf=%u per=%u run=%d\n",
+		app_bytes, n->played_off, pending, n->buffer_bytes,
+		n->period_bytes, n->running);
 	for (i = 0; i < NOAH_TX_BUFS && pending; i++) {
 		struct noah_txbuf *tb = &n->txbufs[i];
 		u8 *ring = runtime->dma_area;
@@ -253,11 +291,19 @@ static void noah_drain_work(struct work_struct *work)
 			(unsigned int)((u8 *)tb->payload - tb->mem) + chunk;
 		tb->inflight = true;
 		rc = virtqueue_add_sgs(n->txq, tb->sgl, 1, 1, tb, GFP_ATOMIC);
+		pr_info("noah-dbg: push i=%u chunk=%u rc=%d\n", i, chunk, rc);
 		if (rc) {
 			tb->inflight = false;
 			break;
 		}
 		notified |= virtqueue_kick_prepare(n->txq);
+		pr_info("noah-pushck %u: %08x %08x\n", tb - n->txbufs,
+			*(u32 *)tb->payload,
+			*(u32 *)(tb->payload + chunk - 4));
+		n->sub_total += chunk;
+		n->sub_off += chunk;
+		if (n->sub_off >= n->buffer_bytes)
+			n->sub_off -= n->buffer_bytes;
 		pending -= chunk;
 		off = (off + chunk) % n->buffer_bytes;
 	}
@@ -298,7 +344,7 @@ static snd_pcm_uframes_t noah_ptr_get(struct snd_pcm_substream *substream)
 	if (!n->buffer_bytes)
 		return 0;
 	return bytes_to_frames(substream->runtime,
-			   n->hw_bytes % n->buffer_bytes);
+			   n->played_off);
 }
 
 static int noah_hw_params(struct snd_pcm_substream *substream,
@@ -343,7 +389,23 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	n->period_bytes = (n->rate * NOAH_PERIOD_MS / 1000) * n->frame_bytes;
 	if (!n->period_bytes || n->period_bytes > NOAH_PERIOD_MAX)
 		return -EINVAL;
-	n->buffer_bytes = 4 * n->period_bytes;
+	/*
+	 * The ring is the core's DMA buffer: the core wraps appl_ptr and
+	 * the dma_area writes at the negotiated buffer size, so the
+	 * driver must stage against exactly that size (a private ring
+	 * size desynchronised the pending-byte accounting and the whole
+	 * stream played silence).
+	 */
+	n->buffer_bytes = params_buffer_size(params) * n->frame_bytes;
+	/*
+	 * Fresh ring per (re)configuration: the core resets appl_ptr
+	 * with the new setup, so the driver's counters must too -
+	 * stale ones underflow the pending diff and make the drain
+	 * push a ringful of stale/zero bytes on the next session.
+	 */
+	n->sub_total = 0;
+	n->sub_off = 0;
+	n->played_off = 0;
 
 	rc = snd_pcm_lib_malloc_pages(substream, n->buffer_bytes);
 	if (rc < 0)
@@ -380,7 +442,9 @@ static int noah_prepare(struct snd_pcm_substream *substream)
 	memset(&p, 0, sizeof(p));
 	p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_PREPARE);
 	p.stream_id = cpu_to_le32(n->stream_id);
-	n->hw_bytes = 0;
+	n->played_off = 0;
+	n->sub_total = 0;
+	n->sub_off = 0;
 	rc = noah_ctl(n, &p, sizeof(p), sizeof(struct virtio_snd_hdr), &out);
 	return rc;
 }
