@@ -523,34 +523,42 @@ static int noah_close(struct snd_pcm_substream *substream)
 	if (!n || !n->running)
 		return 0;
 	runtime = n->substream->runtime;
-	if (!runtime || !runtime->dma_area || !n->buffer_bytes)
-		return 0;
-	ahead = (u64)runtime->control->appl_ptr * n->frame_bytes -
-		n->played_off;
-	if (!ahead || ahead > 8 * 1764)
-		return 0;
-	{
-		int spins = 0;
-		u64 last_sub = ~0ULL;
-		while (ahead > 0 && spins < 200) {
-			u64 sub_ahead;
-			noah_drain_work(&n->drain.work);
-			sub_ahead = (u64)runtime->control->appl_ptr *
-				n->frame_bytes - n->sub_total;
-			/*
-			 * Never spin forever: if a drain pass made no
-			 * progress (buffers stuck inflight because the
-			 * backend stopped consuming), give up and let
-			 * the release drop the backlog as before.
-			 */
-			if (sub_ahead >= last_sub)
-				break;
-			last_sub = sub_ahead;
-			spins++;
-			ahead = sub_ahead;
+	if (runtime && runtime->dma_area && n->buffer_bytes) {
+		ahead = (u64)runtime->control->appl_ptr * n->frame_bytes -
+			n->played_off;
+		if (ahead && ahead <= 8 * 1764) {
+			int spins = 0;
+			u64 last_sub = ~0ULL;
+			while (ahead > 0 && spins < 200) {
+				u64 sub_ahead;
+				noah_drain_work(&n->drain.work);
+				sub_ahead =
+					(u64)runtime->control->appl_ptr *
+					n->frame_bytes - n->sub_total;
+				/*
+				 * Never spin forever: if a drain pass
+				 * made no progress (buffers stuck
+				 * inflight because the backend stopped
+				 * consuming), give up and let the
+				 * release drop the backlog as before.
+				 */
+				if (sub_ahead >= last_sub)
+					break;
+				last_sub = sub_ahead;
+				spins++;
+				ahead = sub_ahead;
+			}
+			snd_pcm_kernel_ioctl(substream,
+					     SNDRV_PCM_IOCTL_DRAIN, NULL);
 		}
 	}
-	snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_DRAIN, NULL);
+	/*
+	 * The drain work reschedules itself while running; the session
+	 * ends here and no STOP will follow, so stop it explicitly or
+	 * it would spin every NOAH_DRAIN_MS forever after the last
+	 * close (continuous background load on a single-vCPU guest).
+	 */
+	n->running = false;
 	return 0;
 }
 
