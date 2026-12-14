@@ -177,8 +177,13 @@ static int noah_ctl(struct noah_snd *n, const void *req, size_t req_len,
 	}
 	notified = rc == 0 && virtqueue_kick_prepare(n->ctlq);
 	spin_unlock_irqrestore(&n->lock, flags);
-	if (rc)
-		goto err;
+	if (rc) {
+		/* never queued: safe to free right here */
+		kfree(m->mem);
+		kfree(m);
+		*rc_out = rc;
+		return rc;
+	}
 	if (notified)
 		/*
 		 * virtqueue_notify(), not virtqueue_kick(): the latter
