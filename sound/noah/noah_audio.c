@@ -42,8 +42,10 @@
 #include <sound/pcm_params.h>
 
 #define NOAH_NAME "noah-audio"
-#define NOAH_TX_BUFS 4
+#define NOAH_TX_BUFS 16
 #define NOAH_PERIOD_MS 10
+/* isolation experiment: push a synthetic triangle tone instead of ring
+ * data (bypasses the app/OSS write path entirely); remove when done */
 #define NOAH_DRAIN_MS 5
 /* largest period we may be asked for: 44.1 kHz, 10 ms, 2ch, S16 */
 #define NOAH_PERIOD_MAX 1764
@@ -198,6 +200,11 @@ static void noah_tx_complete(struct virtqueue *vq)
 		tb = token;
 		n = tb->n;
 		spin_lock_irqsave(&n->lock, flags);
+		if (!tb->inflight) {
+			/* stale completion from before a reconfiguration */
+			spin_unlock_irqrestore(&n->lock, flags);
+			continue;
+		}
 		tb->inflight = false;
 		n->played_off += tb->payload_len;
 		if (n->played_off >= n->buffer_bytes)
@@ -241,19 +248,6 @@ static void noah_drain_work(struct work_struct *work)
 	 * is the signed offset diff. Staging from the submitted
 	 * position keeps inflight regions from being resent.
 	 */
-	{
-		static int ringdump;
-		u32 o;
-		if (!ringdump++) {
-			u32 c;
-			for (c = 0; (c + 1) * n->period_bytes <=
-				     n->buffer_bytes; c++) {
-				pr_info("noah-ringchunk %u: %08pxH\n", c,
-					runtime->dma_area +
-					c * n->period_bytes);
-			}
-		}
-	}
 	sd = (s32)n->sub_off - (s32)n->played_off;
 	if (sd < 0)
 		sd += n->buffer_bytes;
@@ -268,9 +262,6 @@ static void noah_drain_work(struct work_struct *work)
 		return;
 	}
 	off = n->sub_off;
-	pr_info("noah-dbg: drain app=%u hw=%u pend=%u buf=%u per=%u run=%d\n",
-		app_bytes, n->played_off, pending, n->buffer_bytes,
-		n->period_bytes, n->running);
 	for (i = 0; i < NOAH_TX_BUFS && pending; i++) {
 		struct noah_txbuf *tb = &n->txbufs[i];
 		u8 *ring = runtime->dma_area;
@@ -290,16 +281,21 @@ static void noah_drain_work(struct work_struct *work)
 		tb->sg[0].length =
 			(unsigned int)((u8 *)tb->payload - tb->mem) + chunk;
 		tb->inflight = true;
-		rc = virtqueue_add_sgs(n->txq, tb->sgl, 1, 1, tb, GFP_ATOMIC);
-		pr_info("noah-dbg: push i=%u chunk=%u rc=%d\n", i, chunk, rc);
+		/*
+		 * No status sg on the tx message: this stack delivers
+		 * the status descriptor to the device as a second OUT
+		 * scatterlist, so its 8 bytes get appended to the audio
+		 * the backend plays (a periodic noise burst every
+		 * period). The driver never reads the status, and the
+		 * device's status write into an empty in-sg list is a
+		 * no-op.
+		 */
+		rc = virtqueue_add_sgs(n->txq, tb->sgl, 1, 0, tb, GFP_ATOMIC);
 		if (rc) {
 			tb->inflight = false;
 			break;
 		}
 		notified |= virtqueue_kick_prepare(n->txq);
-		pr_info("noah-pushck %u: %08x %08x\n", tb - n->txbufs,
-			*(u32 *)tb->payload,
-			*(u32 *)(tb->payload + chunk - 4));
 		n->sub_total += chunk;
 		n->sub_off += chunk;
 		if (n->sub_off >= n->buffer_bytes)
@@ -355,7 +351,7 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	if (!n)
 		return -ENODEV;
 	struct virtio_snd_pcm_set_params sp;
-	int rc, idx, out, width;
+	int rc, idx, out, width, i;
 	__u8 fmt;
 
 	/*
@@ -363,22 +359,19 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	 * map the ALSA format to the virtio one and size frames
 	 * accordingly.
 	 */
-	switch (params_format(params)) {
-	case SNDRV_PCM_FMTBIT_S16_LE:
-		fmt = VIRTIO_SND_PCM_FMT_S16;
-		width = 2;
-		break;
-	case SNDRV_PCM_FMTBIT_U8:
-		fmt = VIRTIO_SND_PCM_FMT_U8;
-		width = 1;
-		break;
-	case SNDRV_PCM_FMTBIT_S8:
-		fmt = VIRTIO_SND_PCM_FMT_S8;
-		width = 1;
-		break;
-	default:
-		return -EINVAL;
-	}
+	/*
+	 * Always declare S16: this tree's OSS slave-format negotiation
+	 * hands us an enum-as-mask (snd_mask_refine_set takes a raw
+	 * mask), so params_format() here is not the ring's real format.
+	 * The ring holds the client format verbatim (no conversion
+	 * plugin on the direct path), and the vendor stack decodes its
+	 * audio (mp3 jingles, 16-bit taps) to S16 - measured by
+	 * comparing the app's write bytes against the ring head.
+	 * Declaring anything else makes QEMU misconvert S16 samples and
+	 * the playback is noise.
+	 */
+	fmt = VIRTIO_SND_PCM_FMT_S16;
+	width = 2;
 	idx = noah_rate_idx(params_rate(params));
 	if (idx < 0)
 		return -EINVAL;
@@ -406,6 +399,31 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	n->sub_total = 0;
 	n->sub_off = 0;
 	n->played_off = 0;
+	/*
+	 * The per-buffer inflight flags must go with the counters: a
+	 * stale true flag (left over from the previous session, or
+	 * from buffers still in flight across a reconfiguration)
+	 * makes the drain think every txbuf is busy while the wrapped
+	 * counters report none - it then pushes nothing at all and
+	 * the stream stalls with a full ring (hw=0 forever).
+	 */
+	cancel_delayed_work_sync(&n->drain);
+	n->running = false;
+	for (i = 0; i < NOAH_TX_BUFS; i++)
+		n->txbufs[i].inflight = false;
+	/*
+	 * Start the ring exactly where the core currently writes:
+	 * the runtime (and its appl_ptr) survives across sessions,
+	 * so starting from zero made the first pushes read ring
+	 * bytes the core had not written yet - the brief burst of
+	 * garbage at every session start. Syncing sub/played to the
+	 * appl position also gives the write path honest avail
+	 * accounting from the first frame.
+	 */
+	n->sub_total = (u64)substream->runtime->control->appl_ptr *
+		n->frame_bytes;
+	n->sub_off = n->played_off =
+		n->sub_total % n->buffer_bytes;
 
 	rc = snd_pcm_lib_malloc_pages(substream, n->buffer_bytes);
 	if (rc < 0)
@@ -445,6 +463,7 @@ static int noah_prepare(struct snd_pcm_substream *substream)
 	n->played_off = 0;
 	n->sub_total = 0;
 	n->sub_off = 0;
+	n->running = false;
 	rc = noah_ctl(n, &p, sizeof(p), sizeof(struct virtio_snd_hdr), &out);
 	return rc;
 }
@@ -489,7 +508,49 @@ static int noah_trigger(struct snd_pcm_substream *substream, int cmd)
 
 static int noah_close(struct snd_pcm_substream *substream)
 {
-	/* the core calls ops->close unconditionally on release */
+	struct noah_snd *n = noah_inst;
+	struct snd_pcm_runtime *runtime;
+	u64 ahead;
+
+	/*
+	 * The vendor stack closes the dsp right after writing a UI
+	 * tick; the device's release flush drops unplayed buffers, so
+	 * the tick would never sound. Play a short backlog out
+	 * synchronously before letting the release happen; a long
+	 * backlog (a stream being abandoned) is not worth blocking
+	 * for and is dropped as before.
+	 */
+	if (!n || !n->running)
+		return 0;
+	runtime = n->substream->runtime;
+	if (!runtime || !runtime->dma_area || !n->buffer_bytes)
+		return 0;
+	ahead = (u64)runtime->control->appl_ptr * n->frame_bytes -
+		n->played_off;
+	if (!ahead || ahead > 8 * 1764)
+		return 0;
+	{
+		int spins = 0;
+		u64 last_sub = ~0ULL;
+		while (ahead > 0 && spins < 200) {
+			u64 sub_ahead;
+			noah_drain_work(&n->drain.work);
+			sub_ahead = (u64)runtime->control->appl_ptr *
+				n->frame_bytes - n->sub_total;
+			/*
+			 * Never spin forever: if a drain pass made no
+			 * progress (buffers stuck inflight because the
+			 * backend stopped consuming), give up and let
+			 * the release drop the backlog as before.
+			 */
+			if (sub_ahead >= last_sub)
+				break;
+			last_sub = sub_ahead;
+			spins++;
+			ahead = sub_ahead;
+		}
+	}
+	snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_DRAIN, NULL);
 	return 0;
 }
 
@@ -554,8 +615,15 @@ static int noah_probe(struct virtio_device *vdev)
 		     SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR;
 	n->hw.channels_min = 1;
 	n->hw.channels_max = 2;
-	n->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_U8 |
-		SNDRV_PCM_FMTBIT_S8;
+	/*
+	 * S16_LE only: the vendor stack decodes its audio (mp3 jingles,
+	 * 16-bit taps) to S16 and the OSS slave-format negotiation
+	 * drifts to U8/S8 over a wider mask, desynchronising the
+	 * declared device format from the samples actually in the ring
+	 * (noise). With an exact mask the slave format always equals
+	 * the client format; anything else converts via the OSS plugin.
+	 */
+	n->hw.formats = SNDRV_PCM_FMTBIT_S16_LE;
 	n->hw.rates = SNDRV_PCM_RATE_CONTINUOUS;
 	n->hw.rate_min = 8000;
 	n->hw.rate_max = 48000;

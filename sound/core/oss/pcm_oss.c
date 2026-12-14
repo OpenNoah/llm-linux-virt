@@ -1434,28 +1434,44 @@ static ssize_t snd_pcm_oss_write1(struct snd_pcm_substream *substream, const cha
 			bytes -= tmp;
 			xfer += tmp;
 			if (substream->oss.setup.partialfrag ||
-			    /*
-			     * Forward sub-period writes while the stream
-			     * runs: the vendor stack's UI click ticks are
-			     * smaller than one period, and holding them
-			     * in the OSS ring only until the next write
-			     * or close made every tick play seconds late.
-			     */
-			    snd_pcm_running(substream) ||
+			    (snd_pcm_running(substream) &&
+			     runtime->oss.buffer_used <
+			     runtime->oss.period_bytes) ||
 			    runtime->oss.buffer_used == runtime->oss.period_bytes) {
 				tmp = snd_pcm_oss_write2(substream, runtime->oss.buffer + runtime->oss.period_ptr, 
 							 runtime->oss.buffer_used - runtime->oss.period_ptr, 1);
 				if (tmp <= 0)
 					goto err;
 				runtime->oss.bytes += tmp;
-				runtime->oss.period_ptr += tmp;
-				runtime->oss.period_ptr %= runtime->oss.period_bytes;
-				if (runtime->oss.period_ptr == 0 ||
-				    runtime->oss.period_ptr == runtime->oss.buffer_used)
+				if (snd_pcm_running(substream) &&
+				    runtime->oss.buffer_used <
+				    runtime->oss.period_bytes) {
+					/*
+					 * Sub-period forward while the
+					 * stream runs (the vendor UI
+					 * ticks are smaller than one
+					 * period; holding them made
+					 * every tick play seconds
+					 * late). Start a fresh cycle:
+					 * leaving period_ptr advanced
+					 * with buffer_used reset would
+					 * make the next full-period
+					 * write skip that many bytes of
+					 * the accumulated buffer and
+					 * corrupt the stream.
+					 */
+					runtime->oss.period_ptr = 0;
 					runtime->oss.buffer_used = 0;
-				else if ((substream->f_flags & O_NONBLOCK) != 0) {
-					tmp = -EAGAIN;
-					goto err;
+				} else {
+					runtime->oss.period_ptr += tmp;
+					runtime->oss.period_ptr %= runtime->oss.period_bytes;
+					if (runtime->oss.period_ptr == 0 ||
+					    runtime->oss.period_ptr == runtime->oss.buffer_used)
+						runtime->oss.buffer_used = 0;
+					else if ((substream->f_flags & O_NONBLOCK) != 0) {
+						tmp = -EAGAIN;
+						goto err;
+					}
 				}
 			}
 		} else {
