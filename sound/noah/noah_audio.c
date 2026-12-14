@@ -514,9 +514,17 @@ static int noah_prepare(struct snd_pcm_substream *substream)
 	memset(&p, 0, sizeof(p));
 	p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_PREPARE);
 	p.stream_id = cpu_to_le32(n->stream_id);
-	n->played_off = 0;
-	n->sub_total = 0;
-	n->sub_off = 0;
+	/*
+	 * The runtime and its appl_ptr survive across sessions, so the
+	 * ring counters must start where the core currently writes, not
+	 * at zero: from zero the first pushes read ring bytes from before
+	 * the appl position - the previous session's audio, replayed at
+	 * every new session start (the stale tail of an earlier stream).
+	 */
+	n->sub_total = (u32)((u64)substream->runtime->control->appl_ptr *
+			     n->frame_bytes);
+	n->sub_off = n->played_off = n->buffer_bytes ?
+		n->sub_total % n->buffer_bytes : 0;
 	n->running = false;
 	rc = noah_ctl(n, &p, sizeof(p), sizeof(struct virtio_snd_hdr), &out);
 	return rc;
