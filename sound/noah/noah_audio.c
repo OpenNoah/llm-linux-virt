@@ -460,9 +460,18 @@ static int noah_prepare(struct snd_pcm_substream *substream)
 	memset(&p, 0, sizeof(p));
 	p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_PREPARE);
 	p.stream_id = cpu_to_le32(n->stream_id);
-	n->played_off = 0;
-	n->sub_total = 0;
-	n->sub_off = 0;
+	/*
+	 * Sync the ring to where the core currently writes instead of
+	 * zeroing: the runtime (and appl_ptr) survives across sessions,
+	 * so a zeroed ring made every post-boot session start reading
+	 * unwritten ring bytes - the brief burst of garbage at the
+	 * beginning of later sessions (the boot jingle, starting at
+	 * appl 0, was unaffected).
+	 */
+	n->sub_total = (u64)substream->runtime->control->appl_ptr *
+		n->frame_bytes;
+	n->sub_off = n->played_off =
+		n->sub_total % n->buffer_bytes;
 	n->running = false;
 	rc = noah_ctl(n, &p, sizeof(p), sizeof(struct virtio_snd_hdr), &out);
 	return rc;
