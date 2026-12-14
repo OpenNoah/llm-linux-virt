@@ -525,8 +525,15 @@ static int noah_close(struct snd_pcm_substream *substream)
 	runtime = n->substream->runtime;
 	if (!runtime || !runtime->dma_area || !n->buffer_bytes)
 		return 0;
+	/*
+	 * Gate on the monotonic submit counter, not the wrapped ring
+	 * offset: played_off wraps every ringful, so the old diff
+	 * counted each wrap as backlog and took the "long backlog,
+	 * drop it" path for any session longer than the ring - the
+	 * tick written right before close was never drained there.
+	 */
 	ahead = (u64)runtime->control->appl_ptr * n->frame_bytes -
-		n->played_off;
+		n->sub_total;
 	if (!ahead || ahead > 8 * 1764)
 		return 0;
 	{
