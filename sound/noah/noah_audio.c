@@ -92,7 +92,6 @@ static struct noah_snd *noah_inst;
 
 struct noah_ctlmsg {
 	struct completion done;
-	bool timed_out;
 	int rc;
 	u8 *mem;
 	size_t resp_off;
@@ -128,17 +127,6 @@ static void noah_ctl_complete(struct virtqueue *vq)
 
 	while ((token = virtqueue_get_buf(vq, &len))) {
 		m = token;
-		if (m->timed_out) {
-			/*
-			 * The waiter gave up but the message is still
-			 * the vring token; free it here instead of in
-			 * the waiter (freeing it there was a
-			 * use-after-free waiting for a late response).
-			 */
-			kfree(m->mem);
-			kfree(m);
-			continue;
-		}
 		hdr = (struct virtio_snd_hdr *)(m->mem + m->resp_off);
 		m->rc = hdr->code == cpu_to_le32(VIRTIO_SND_S_OK) ? 0 : -EIO;
 		complete(&m->done);
@@ -177,13 +165,8 @@ static int noah_ctl(struct noah_snd *n, const void *req, size_t req_len,
 	}
 	notified = rc == 0 && virtqueue_kick_prepare(n->ctlq);
 	spin_unlock_irqrestore(&n->lock, flags);
-	if (rc) {
-		/* never queued: safe to free right here */
-		kfree(m->mem);
-		kfree(m);
-		*rc_out = rc;
-		return rc;
-	}
+	if (rc)
+		goto err;
 	if (notified)
 		/*
 		 * virtqueue_notify(), not virtqueue_kick(): the latter
@@ -194,17 +177,11 @@ static int noah_ctl(struct noah_snd *n, const void *req, size_t req_len,
 		virtqueue_notify(n->ctlq);
 
 	if (!wait_for_completion_timeout(&m->done, msecs_to_jiffies(1000))) {
-		/*
-		 * Leave the message queued as its vring token and let
-		 * the completion callback free it; a device that
-		 * never responds leaks one message, which is strictly
-		 * better than freeing it under the queue.
-		 */
-		m->timed_out = true;
-		*rc_out = -ETIMEDOUT;
-		return -ETIMEDOUT;
+		rc = -ETIMEDOUT;
+		goto err;
 	}
 	rc = m->rc;
+err:
 	kfree(m->mem);
 	kfree(m);
 	*rc_out = rc;
@@ -483,18 +460,9 @@ static int noah_prepare(struct snd_pcm_substream *substream)
 	memset(&p, 0, sizeof(p));
 	p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_PREPARE);
 	p.stream_id = cpu_to_le32(n->stream_id);
-	/*
-	 * Sync the ring to where the core currently writes instead of
-	 * zeroing: the runtime (and appl_ptr) survives across sessions,
-	 * so a zeroed ring made every post-boot session start reading
-	 * unwritten ring bytes - the brief burst of garbage at the
-	 * beginning of later sessions (the boot jingle, starting at
-	 * appl 0, was unaffected).
-	 */
-	n->sub_total = (u64)substream->runtime->control->appl_ptr *
-		n->frame_bytes;
-	n->sub_off = n->played_off =
-		n->sub_total % n->buffer_bytes;
+	n->played_off = 0;
+	n->sub_total = 0;
+	n->sub_off = 0;
 	n->running = false;
 	rc = noah_ctl(n, &p, sizeof(p), sizeof(struct virtio_snd_hdr), &out);
 	return rc;
@@ -555,42 +523,34 @@ static int noah_close(struct snd_pcm_substream *substream)
 	if (!n || !n->running)
 		return 0;
 	runtime = n->substream->runtime;
-	if (runtime && runtime->dma_area && n->buffer_bytes) {
-		ahead = (u64)runtime->control->appl_ptr * n->frame_bytes -
-			n->played_off;
-		if (ahead && ahead <= 8 * 1764) {
-			int spins = 0;
-			u64 last_sub = ~0ULL;
-			while (ahead > 0 && spins < 200) {
-				u64 sub_ahead;
-				noah_drain_work(&n->drain.work);
-				sub_ahead =
-					(u64)runtime->control->appl_ptr *
-					n->frame_bytes - n->sub_total;
-				/*
-				 * Never spin forever: if a drain pass
-				 * made no progress (buffers stuck
-				 * inflight because the backend stopped
-				 * consuming), give up and let the
-				 * release drop the backlog as before.
-				 */
-				if (sub_ahead >= last_sub)
-					break;
-				last_sub = sub_ahead;
-				spins++;
-				ahead = sub_ahead;
-			}
-			snd_pcm_kernel_ioctl(substream,
-					     SNDRV_PCM_IOCTL_DRAIN, NULL);
+	if (!runtime || !runtime->dma_area || !n->buffer_bytes)
+		return 0;
+	ahead = (u64)runtime->control->appl_ptr * n->frame_bytes -
+		n->played_off;
+	if (!ahead || ahead > 8 * 1764)
+		return 0;
+	{
+		int spins = 0;
+		u64 last_sub = ~0ULL;
+		while (ahead > 0 && spins < 200) {
+			u64 sub_ahead;
+			noah_drain_work(&n->drain.work);
+			sub_ahead = (u64)runtime->control->appl_ptr *
+				n->frame_bytes - n->sub_total;
+			/*
+			 * Never spin forever: if a drain pass made no
+			 * progress (buffers stuck inflight because the
+			 * backend stopped consuming), give up and let
+			 * the release drop the backlog as before.
+			 */
+			if (sub_ahead >= last_sub)
+				break;
+			last_sub = sub_ahead;
+			spins++;
+			ahead = sub_ahead;
 		}
 	}
-	/*
-	 * The drain work reschedules itself while running; the session
-	 * ends here and no STOP will follow, so stop it explicitly or
-	 * it would spin every NOAH_DRAIN_MS forever after the last
-	 * close (continuous background load on a single-vCPU guest).
-	 */
-	n->running = false;
+	snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_DRAIN, NULL);
 	return 0;
 }
 
