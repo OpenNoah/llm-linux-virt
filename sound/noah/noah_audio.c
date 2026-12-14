@@ -26,6 +26,7 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/virtio.h>
@@ -594,9 +595,9 @@ static int noah_close(struct snd_pcm_substream *substream)
 	 */
 	ahead = (u64)runtime->control->appl_ptr * n->frame_bytes -
 		n->sub_total;
-	if (!ahead || ahead > 8 * 1764)
+	if (ahead > 8 * 1764)
 		return 0;
-	{
+	if (ahead) {
 		int spins = 0;
 		u64 last_sub = ~0ULL;
 		while (ahead > 0 && spins < 200) {
@@ -615,6 +616,31 @@ static int noah_close(struct snd_pcm_substream *substream)
 			last_sub = sub_ahead;
 			spins++;
 			ahead = sub_ahead;
+		}
+	}
+	/*
+	 * Everything submitted must have left the driver before the
+	 * release stops the device: the device keeps queued tx buffers
+	 * across a STOP (its START replays them), so a tail still in
+	 * flight at close played at the start of the next session. Wait
+	 * for the completions, bounded so a stuck device cannot hang
+	 * the close.
+	 */
+	{
+		unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+
+		while (time_before(jiffies, deadline)) {
+			unsigned long flags;
+			bool busy = false;
+			int i;
+
+			spin_lock_irqsave(&n->lock, flags);
+			for (i = 0; i < NOAH_TX_BUFS; i++)
+				busy |= n->txbufs[i].inflight;
+			spin_unlock_irqrestore(&n->lock, flags);
+			if (!busy)
+				break;
+			msleep(2);
 		}
 	}
 	snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_DRAIN, NULL);
