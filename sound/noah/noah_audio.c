@@ -92,6 +92,7 @@ static struct noah_snd *noah_inst;
 
 struct noah_ctlmsg {
 	struct completion done;
+	bool timed_out;
 	int rc;
 	u8 *mem;
 	size_t resp_off;
@@ -127,6 +128,17 @@ static void noah_ctl_complete(struct virtqueue *vq)
 
 	while ((token = virtqueue_get_buf(vq, &len))) {
 		m = token;
+		if (m->timed_out) {
+			/*
+			 * The waiter gave up but the message is still
+			 * the vring token; free it here instead of in
+			 * the waiter (freeing it there was a
+			 * use-after-free waiting for a late response).
+			 */
+			kfree(m->mem);
+			kfree(m);
+			continue;
+		}
 		hdr = (struct virtio_snd_hdr *)(m->mem + m->resp_off);
 		m->rc = hdr->code == cpu_to_le32(VIRTIO_SND_S_OK) ? 0 : -EIO;
 		complete(&m->done);
@@ -177,11 +189,17 @@ static int noah_ctl(struct noah_snd *n, const void *req, size_t req_len,
 		virtqueue_notify(n->ctlq);
 
 	if (!wait_for_completion_timeout(&m->done, msecs_to_jiffies(1000))) {
-		rc = -ETIMEDOUT;
-		goto err;
+		/*
+		 * Leave the message queued as its vring token and let
+		 * the completion callback free it; a device that
+		 * never responds leaks one message, which is strictly
+		 * better than freeing it under the queue.
+		 */
+		m->timed_out = true;
+		*rc_out = -ETIMEDOUT;
+		return -ETIMEDOUT;
 	}
 	rc = m->rc;
-err:
 	kfree(m->mem);
 	kfree(m);
 	*rc_out = rc;
