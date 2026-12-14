@@ -1401,12 +1401,6 @@ static ssize_t snd_pcm_oss_write1(struct snd_pcm_substream *substream, const cha
 	size_t xfer = 0;
 	ssize_t tmp = 0;
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	static unsigned long ossdbg_writes;
-
-	if (ossdbg_writes < 10 || (ossdbg_writes++ % 500) == 0)
-		pr_info("OSSDBG: write bytes=%zu n=%lu task=%s\n", bytes,
-			ossdbg_writes, current->comm);
-
 	if (atomic_read(&substream->mmap_count))
 		return -ENXIO;
 
@@ -2526,9 +2520,6 @@ static int snd_pcm_oss_open(struct inode *inode, struct file *file)
 
 	nonseekable_open(inode, file);
 
-	pr_info("OSSDBG: open minor=%d task=%s\n", iminor(inode),
-		current->comm);
-
 	pcm = snd_lookup_oss_minor_data(iminor(inode),
 					SNDRV_OSS_DEVICE_TYPE_PCM);
 	if (pcm == NULL) {
@@ -2609,9 +2600,6 @@ static int snd_pcm_oss_release(struct inode *inode, struct file *file)
 	struct snd_pcm_substream *substream;
 	struct snd_pcm_oss_file *pcm_oss_file;
 
-	pr_info("OSSDBG: release minor=%d task=%s\n", iminor(inode),
-		current->comm);
-
 	pcm_oss_file = file->private_data;
 	substream = pcm_oss_file->streams[SNDRV_PCM_STREAM_PLAYBACK];
 	if (substream == NULL)
@@ -2635,8 +2623,6 @@ static long snd_pcm_oss_ioctl(struct file *file, unsigned int cmd, unsigned long
 	struct snd_pcm_oss_file *pcm_oss_file;
 	int __user *p = (int __user *)arg;
 	int res;
-
-	pr_info("OSSDBG: ioctl task=%s cmd=%#x\n", current->comm, cmd);
 
 	pcm_oss_file = file->private_data;
 	if (cmd == OSS_GETVERSION)
