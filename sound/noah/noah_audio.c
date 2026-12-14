@@ -691,7 +691,18 @@ static int noah_probe(struct virtio_device *vdev)
 	 * the client format; anything else converts via the OSS plugin.
 	 */
 	n->hw.formats = SNDRV_PCM_FMTBIT_S16_LE;
-	n->hw.rates = SNDRV_PCM_RATE_CONTINUOUS;
+	/*
+	 * Only the rates noah_rates[] can map to a device rate. With
+	 * RATE_CONTINUOUS the core accepted any rate in range (the vendor
+	 * wav player asks for 24000), then noah_hw_params() refused it
+	 * with EINVAL, so the OSS SPEED ioctl failed and the click was
+	 * never written. A discrete mask makes the core pick a supported
+	 * rate and convert through the rate plugin.
+	 */
+	n->hw.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_11025 |
+		      SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_22050 |
+		      SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
+		      SNDRV_PCM_RATE_48000;
 	n->hw.rate_min = 8000;
 	n->hw.rate_max = 48000;
 	n->hw.buffer_bytes_max = 4 * 64 * 1024;
