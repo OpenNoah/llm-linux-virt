@@ -95,6 +95,7 @@ struct noah_ctlmsg {
 	int rc;
 	u8 *mem;
 	size_t resp_off;
+	bool async;	/* fire-and-forget: the completion frees it */
 };
 
 /* ALSA frame rate -> VIRTIO_SND_PCM_RATE_* (subset we allow) */
@@ -127,10 +128,62 @@ static void noah_ctl_complete(struct virtqueue *vq)
 
 	while ((token = virtqueue_get_buf(vq, &len))) {
 		m = token;
+		if (m->async) {
+			kfree(m->mem);
+			kfree(m);
+			continue;
+		}
 		hdr = (struct virtio_snd_hdr *)(m->mem + m->resp_off);
 		m->rc = hdr->code == cpu_to_le32(VIRTIO_SND_S_OK) ? 0 : -EIO;
 		complete(&m->done);
 	}
+}
+
+/*
+ * Queue a control request without waiting for its response. For the
+ * trigger STOP path, which the ALSA core may call from interrupt
+ * context (underrun stop from the period-elapsed path): it must never
+ * sleep. The completion callback frees the message.
+ */
+static void noah_ctl_async(struct noah_snd *n, const void *req, size_t req_len,
+			   size_t resp_len)
+{
+	struct noah_ctlmsg *m;
+	struct scatterlist sg[2];
+	struct scatterlist *sgl[2];
+	unsigned long flags;
+	unsigned int notified;
+	int rc;
+
+	m = kzalloc(sizeof(*m), GFP_ATOMIC);
+	if (!m)
+		return;
+	m->mem = kzalloc(req_len + resp_len, GFP_ATOMIC);
+	if (!m->mem) {
+		kfree(m);
+		return;
+	}
+	memcpy(m->mem, req, req_len);
+	m->resp_off = req_len;
+	m->async = true;
+
+	sg_init_table(sg, 2);
+	sg_set_buf(&sg[0], m->mem, req_len);
+	sg_set_buf(&sg[1], m->mem + req_len, resp_len);
+	sgl[0] = &sg[0];
+	sgl[1] = &sg[1];
+
+	spin_lock_irqsave(&n->lock, flags);
+	rc = virtqueue_add_sgs(n->ctlq, sgl, 1, 1, m, GFP_ATOMIC);
+	notified = rc == 0 && virtqueue_kick_prepare(n->ctlq);
+	spin_unlock_irqrestore(&n->lock, flags);
+	if (rc) {
+		kfree(m->mem);
+		kfree(m);
+		return;
+	}
+	if (notified)
+		virtqueue_notify(n->ctlq);
 }
 
 static int noah_ctl(struct noah_snd *n, const void *req, size_t req_len,
@@ -495,12 +548,19 @@ static int noah_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		cancel_delayed_work_sync(&n->drain);
+		/*
+		 * May run in interrupt context (underrun stop), so no
+		 * sleeping here: the drain work is cancelled without
+		 * waiting (it returns on !running), and the device
+		 * stop is queued fire-and-forget. The virtqueue is
+		 * FIFO, so a following START still lands after it.
+		 */
 		n->running = false;
+		cancel_delayed_work(&n->drain);
 		p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_STOP);
-		rc = noah_ctl(n, &p, sizeof(p),
-			      sizeof(struct virtio_snd_hdr), &out);
-		return rc;
+		noah_ctl_async(n, &p, sizeof(p),
+			       sizeof(struct virtio_snd_hdr));
+		return 0;
 	default:
 		return -EINVAL;
 	}
