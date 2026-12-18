@@ -84,6 +84,7 @@ struct noah_snd {
 	u32 stream_id;
 	bool dev_prepared;	/* device stream set up (RELEASE is legal) */
 	bool dev_started;	/* device stream running (kept across sessions) */
+	unsigned long last_done;	/* jiffies of the last tx completion */
 	unsigned int dev_rate, dev_channels;
 	u32 dev_buffer_bytes, dev_period_bytes;
 	struct snd_pcm_hardware hw;
@@ -217,6 +218,7 @@ static void noah_tx_complete(struct virtqueue *vq)
 			continue;
 		}
 		tb->inflight = false;
+		n->last_done = jiffies;
 		n->played_off += tb->payload_len;
 		if (n->played_off >= n->buffer_bytes)
 			n->played_off -= n->buffer_bytes;
@@ -474,19 +476,26 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 		return 0;
 
 	/*
-	 * A real reconfiguration needs the device stopped. Everything
-	 * submitted has completed (quiesce); give the host a moment to
-	 * play out what the device already passed on, so the stop does
-	 * not hold any of it for the next start.
+	 * Format change. Do not STOP/RELEASE the device for it: the
+	 * stop disables the host voice and pauses the pipewire stream,
+	 * and the first short sound after the resume was lost (the
+	 * first tick after closing the MP3 player never sounded).
+	 * Instead re-set the params and re-prepare the running stream:
+	 * QEMU re-inits only the guest-side voice (its host side keeps
+	 * running at the fixed mixer format, playing silence), and the
+	 * next START re-activates it. The re-init drops what the old
+	 * voice still had mixed, so if the device took audio within the
+	 * last 100 ms, give the host the rest of that time to play it.
+	 * Only then: an unconditional wait made every open after an idle
+	 * gap 100 ms slower, and the vendor wav player then dropped the
+	 * wheel tick (it wrote its 130-byte lead-in and nothing else).
 	 */
 	if (n->dev_started) {
-		msleep(100);
-		noah_dev_cmd(n, VIRTIO_SND_R_PCM_STOP);
-		n->dev_started = false;
-	}
-	if (n->dev_prepared) {
-		noah_dev_cmd(n, VIRTIO_SND_R_PCM_RELEASE);
-		n->dev_prepared = false;
+		unsigned long until = n->last_done + msecs_to_jiffies(100);
+
+		if (time_before(jiffies, until))
+			msleep(jiffies_to_msecs(until - jiffies));
+		n->dev_started = false;	/* re-activate on next START */
 	}
 
 	memset(&sp, 0, sizeof(sp));
@@ -506,6 +515,10 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	n->dev_channels = channels;
 	n->dev_buffer_bytes = buffer_bytes;
 	n->dev_period_bytes = period_bytes;
+	if (n->dev_prepared) {
+		/* apply the new params to the existing device stream */
+		noah_dev_cmd(n, VIRTIO_SND_R_PCM_PREPARE);
+	}
 	return 0;
 }
 
