@@ -1427,26 +1427,26 @@ static ssize_t snd_pcm_oss_write1(struct snd_pcm_substream *substream, const cha
 			buf += tmp;
 			bytes -= tmp;
 			xfer += tmp;
+			/*
+			 * Forward a sub-period write at once, running or
+			 * not: the vendor dsp driver (jz_i2s write) queues
+			 * every write as its own fragment, partial or not,
+			 * and starts the DMA right away. Holding it until a
+			 * full period made a UI tick smaller than one
+			 * period wait for the close (~2 s late, then cut).
+			 */
 			if (substream->oss.setup.partialfrag ||
-			    (snd_pcm_running(substream) &&
-			     runtime->oss.buffer_used <
-			     runtime->oss.period_bytes) ||
-			    runtime->oss.buffer_used == runtime->oss.period_bytes) {
+			    runtime->oss.buffer_used <= runtime->oss.period_bytes) {
 				tmp = snd_pcm_oss_write2(substream, runtime->oss.buffer + runtime->oss.period_ptr, 
 							 runtime->oss.buffer_used - runtime->oss.period_ptr, 1);
 				if (tmp <= 0)
 					goto err;
 				runtime->oss.bytes += tmp;
-				if (snd_pcm_running(substream) &&
-				    runtime->oss.buffer_used <
+				if (runtime->oss.buffer_used <
 				    runtime->oss.period_bytes) {
 					/*
-					 * Sub-period forward while the
-					 * stream runs (the vendor UI
-					 * ticks are smaller than one
-					 * period; holding them made
-					 * every tick play seconds
-					 * late). Start a fresh cycle:
+					 * Sub-period forward: start a
+					 * fresh cycle:
 					 * leaving period_ptr advanced
 					 * with buffer_used reset would
 					 * make the next full-period
