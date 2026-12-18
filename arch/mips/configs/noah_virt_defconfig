@@ -37,6 +37,9 @@ CONFIG_IP_PNP_BOOTP=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_VIRTIO_BLK=y
+# /proc/jz/imem: vendor IPU frame memory (the vendor MPlayer drives the
+# JZ4740 IPU itself through /dev/mem)
+CONFIG_JZ4740_IMEM=y
 CONFIG_SCSI=y
 CONFIG_BLK_DEV_SD=y
 CONFIG_NETDEVICES=y

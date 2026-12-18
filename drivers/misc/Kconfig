@@ -50,6 +50,16 @@ config AD525X_DPOT_SPI
 	  To compile this driver as a module, choose M here: the
 	  module will be called ad525x_dpot-spi.
 
+config JZ4740_IMEM
+	bool "Ingenic JZ4740 IPU frame memory (/proc/jz/imem)"
+	depends on OF && PROC_FS
+	help
+	  Reserve 4 MiB of contiguous memory for the JZ4740 IPU when the
+	  device tree has an "ingenic,jz4740-ipu" node, and hand it out via
+	  the vendor kernel's /proc/jz/imem interface. Vendor software (e.g.
+	  the Noah MPlayer) allocates IPU frame buffers there and drives the
+	  IPU itself through /dev/mem.
+
 config DUMMY_IRQ
 	tristate "Dummy IRQ handler"
 	help
