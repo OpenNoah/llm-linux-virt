@@ -82,6 +82,10 @@ struct noah_snd {
 	u32 buffer_bytes, period_bytes;
 	unsigned int rate, channels, frame_bytes;
 	u32 stream_id;
+	bool dev_prepared;	/* device stream set up (RELEASE is legal) */
+	bool dev_started;	/* device stream running (kept across sessions) */
+	unsigned int dev_rate, dev_channels;
+	u32 dev_buffer_bytes, dev_period_bytes;
 	struct snd_pcm_hardware hw;
 
 	struct delayed_work drain;
@@ -138,53 +142,6 @@ static void noah_ctl_complete(struct virtqueue *vq)
 		m->rc = hdr->code == cpu_to_le32(VIRTIO_SND_S_OK) ? 0 : -EIO;
 		complete(&m->done);
 	}
-}
-
-/*
- * Queue a control request without waiting for its response. For the
- * trigger STOP path, which the ALSA core may call from interrupt
- * context (underrun stop from the period-elapsed path): it must never
- * sleep. The completion callback frees the message.
- */
-static void noah_ctl_async(struct noah_snd *n, const void *req, size_t req_len,
-			   size_t resp_len)
-{
-	struct noah_ctlmsg *m;
-	struct scatterlist sg[2];
-	struct scatterlist *sgl[2];
-	unsigned long flags;
-	unsigned int notified;
-	int rc;
-
-	m = kzalloc(sizeof(*m), GFP_ATOMIC);
-	if (!m)
-		return;
-	m->mem = kzalloc(req_len + resp_len, GFP_ATOMIC);
-	if (!m->mem) {
-		kfree(m);
-		return;
-	}
-	memcpy(m->mem, req, req_len);
-	m->resp_off = req_len;
-	m->async = true;
-
-	sg_init_table(sg, 2);
-	sg_set_buf(&sg[0], m->mem, req_len);
-	sg_set_buf(&sg[1], m->mem + req_len, resp_len);
-	sgl[0] = &sg[0];
-	sgl[1] = &sg[1];
-
-	spin_lock_irqsave(&n->lock, flags);
-	rc = virtqueue_add_sgs(n->ctlq, sgl, 1, 1, m, GFP_ATOMIC);
-	notified = rc == 0 && virtqueue_kick_prepare(n->ctlq);
-	spin_unlock_irqrestore(&n->lock, flags);
-	if (rc) {
-		kfree(m->mem);
-		kfree(m);
-		return;
-	}
-	if (notified)
-		virtqueue_notify(n->ctlq);
 }
 
 static int noah_ctl(struct noah_snd *n, const void *req, size_t req_len,
@@ -397,6 +354,64 @@ static snd_pcm_uframes_t noah_ptr_get(struct snd_pcm_substream *substream)
 			   n->played_off);
 }
 
+static void noah_dev_cmd(struct noah_snd *n, u32 code)
+{
+	struct virtio_snd_pcm_hdr p;
+	int out;
+
+	memset(&p, 0, sizeof(p));
+	p.hdr.code = cpu_to_le32(code);
+	p.stream_id = cpu_to_le32(n->stream_id);
+	noah_ctl(n, &p, sizeof(p), sizeof(struct virtio_snd_hdr), &out);
+}
+
+/*
+ * The device stream is kept running across sessions: stopping it while
+ * audio is still queued between here and the host (device queue, mixing
+ * engine, pipewire) left that audio held, and it played at the next
+ * start - the tail of an MP3 in the following tick. With the device
+ * running, whatever was submitted simply plays out and the host fills
+ * any gap with silence.
+ *
+ * So a session end only waits for the submitted buffers to complete
+ * (they play in real time, at most NOAH_TX_BUFS periods). If the device
+ * stops consuming, fall back to stop + release, which hands every held
+ * buffer back.
+ */
+static void noah_quiesce(struct noah_snd *n)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+	unsigned long flags;
+	bool busy;
+	int i;
+
+	n->running = false;
+	cancel_delayed_work_sync(&n->drain);
+	for (;;) {
+		busy = false;
+		spin_lock_irqsave(&n->lock, flags);
+		for (i = 0; i < NOAH_TX_BUFS; i++)
+			busy |= n->txbufs[i].inflight;
+		spin_unlock_irqrestore(&n->lock, flags);
+		if (!busy || !time_before(jiffies, deadline))
+			break;
+		msleep(2);
+	}
+	if (busy && n->dev_prepared) {
+		noah_dev_cmd(n, VIRTIO_SND_R_PCM_STOP);
+		noah_dev_cmd(n, VIRTIO_SND_R_PCM_RELEASE);
+		n->dev_started = false;
+		n->dev_prepared = false;
+	}
+	spin_lock_irqsave(&n->lock, flags);
+	for (i = 0; i < NOAH_TX_BUFS; i++)
+		n->txbufs[i].inflight = false;
+	n->played_off = 0;
+	n->sub_total = 0;
+	n->sub_off = 0;
+	spin_unlock_irqrestore(&n->lock, flags);
+}
+
 static int noah_hw_params(struct snd_pcm_substream *substream,
 			  struct snd_pcm_hw_params *params)
 {
@@ -405,14 +420,11 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	if (!n)
 		return -ENODEV;
 	struct virtio_snd_pcm_set_params sp;
-	int rc, idx, out, width, i;
+	int rc, idx, out, width;
+	unsigned int rate, channels;
+	u32 period_bytes, buffer_bytes;
 	__u8 fmt;
 
-	/*
-	 * The vendor stack plays 8-bit audio (UI ticks/jingles);
-	 * map the ALSA format to the virtio one and size frames
-	 * accordingly.
-	 */
 	/*
 	 * Always declare S16: this tree's OSS slave-format negotiation
 	 * hands us an enum-as-mask (snd_mask_refine_set takes a raw
@@ -426,62 +438,56 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	 */
 	fmt = VIRTIO_SND_PCM_FMT_S16;
 	width = 2;
-	idx = noah_rate_idx(params_rate(params));
+	rate = params_rate(params);
+	idx = noah_rate_idx(rate);
 	if (idx < 0)
 		return -EINVAL;
-
-	n->channels = params_channels(params);
-	n->frame_bytes = width * n->channels;
-	n->rate = params_rate(params);
-	n->period_bytes = (n->rate * NOAH_PERIOD_MS / 1000) * n->frame_bytes;
-	if (!n->period_bytes || n->period_bytes > NOAH_PERIOD_MAX)
+	channels = params_channels(params);
+	period_bytes = (rate * NOAH_PERIOD_MS / 1000) * width * channels;
+	if (!period_bytes || period_bytes > NOAH_PERIOD_MAX)
 		return -EINVAL;
 	/*
 	 * The ring is the core's DMA buffer: the core wraps appl_ptr and
 	 * the dma_area writes at the negotiated buffer size, so the
-	 * driver must stage against exactly that size (a private ring
-	 * size desynchronised the pending-byte accounting and the whole
-	 * stream played silence).
+	 * driver must stage against exactly that size.
 	 */
-	n->buffer_bytes = params_buffer_size(params) * n->frame_bytes;
-	/*
-	 * Fresh ring per (re)configuration: the core resets appl_ptr
-	 * with the new setup, so the driver's counters must too -
-	 * stale ones underflow the pending diff and make the drain
-	 * push a ringful of stale/zero bytes on the next session.
-	 */
-	n->sub_total = 0;
-	n->sub_off = 0;
-	n->played_off = 0;
-	/*
-	 * The per-buffer inflight flags must go with the counters: a
-	 * stale true flag (left over from the previous session, or
-	 * from buffers still in flight across a reconfiguration)
-	 * makes the drain think every txbuf is busy while the wrapped
-	 * counters report none - it then pushes nothing at all and
-	 * the stream stalls with a full ring (hw=0 forever).
-	 */
-	cancel_delayed_work_sync(&n->drain);
-	n->running = false;
-	for (i = 0; i < NOAH_TX_BUFS; i++)
-		n->txbufs[i].inflight = false;
-	/*
-	 * Start the ring exactly where the core currently writes:
-	 * the runtime (and its appl_ptr) survives across sessions,
-	 * so starting from zero made the first pushes read ring
-	 * bytes the core had not written yet - the brief burst of
-	 * garbage at every session start. Syncing sub/played to the
-	 * appl position also gives the write path honest avail
-	 * accounting from the first frame.
-	 */
-	n->sub_total = (u64)substream->runtime->control->appl_ptr *
-		n->frame_bytes;
-	n->sub_off = n->played_off =
-		n->sub_total % n->buffer_bytes;
+	buffer_bytes = params_buffer_size(params) * width * channels;
+
+	/* let what the previous session submitted play out first */
+	noah_quiesce(n);
+
+	n->channels = channels;
+	n->frame_bytes = width * channels;
+	n->rate = rate;
+	n->period_bytes = period_bytes;
+	n->buffer_bytes = buffer_bytes;
 
 	rc = snd_pcm_lib_malloc_pages(substream, n->buffer_bytes);
 	if (rc < 0)
 		return rc;
+
+	/* same device configuration: keep the running stream as is */
+	if (n->dev_prepared && n->dev_rate == rate &&
+	    n->dev_channels == channels &&
+	    n->dev_buffer_bytes == buffer_bytes &&
+	    n->dev_period_bytes == period_bytes)
+		return 0;
+
+	/*
+	 * A real reconfiguration needs the device stopped. Everything
+	 * submitted has completed (quiesce); give the host a moment to
+	 * play out what the device already passed on, so the stop does
+	 * not hold any of it for the next start.
+	 */
+	if (n->dev_started) {
+		msleep(100);
+		noah_dev_cmd(n, VIRTIO_SND_R_PCM_STOP);
+		n->dev_started = false;
+	}
+	if (n->dev_prepared) {
+		noah_dev_cmd(n, VIRTIO_SND_R_PCM_RELEASE);
+		n->dev_prepared = false;
+	}
 
 	memset(&sp, 0, sizeof(sp));
 	sp.hdr.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_SET_PARAMS);
@@ -492,41 +498,45 @@ static int noah_hw_params(struct snd_pcm_substream *substream,
 	sp.format = fmt;
 	sp.rate = (__u8)idx;
 	rc = noah_ctl(n, &sp, sizeof(sp), sizeof(struct virtio_snd_hdr), &out);
-	if (rc)
+	if (rc) {
 		snd_pcm_lib_free_pages(substream);
-	return rc;
+		return rc;
+	}
+	n->dev_rate = rate;
+	n->dev_channels = channels;
+	n->dev_buffer_bytes = buffer_bytes;
+	n->dev_period_bytes = period_bytes;
+	return 0;
 }
 
 static int noah_hw_free(struct snd_pcm_substream *substream)
 {
+	if (noah_inst)
+		noah_quiesce(noah_inst);
 	return snd_pcm_lib_free_pages(substream);
 }
 
 static int noah_prepare(struct snd_pcm_substream *substream)
 {
 	struct noah_snd *n = noah_inst;
-
-	if (!n)
-		return -ENODEV;
 	struct virtio_snd_pcm_hdr p;
 	int rc, out;
 
+	if (!n)
+		return -ENODEV;
+	/*
+	 * Counters restart at zero: after ops->prepare the core resets
+	 * hw_ptr to 0 and sets appl_ptr = hw_ptr.
+	 */
+	noah_quiesce(n);
+	if (n->dev_prepared)
+		return 0;	/* device stream already set up (maybe running) */
 	memset(&p, 0, sizeof(p));
 	p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_PREPARE);
 	p.stream_id = cpu_to_le32(n->stream_id);
-	/*
-	 * The runtime and its appl_ptr survive across sessions, so the
-	 * ring counters must start where the core currently writes, not
-	 * at zero: from zero the first pushes read ring bytes from before
-	 * the appl position - the previous session's audio, replayed at
-	 * every new session start (the stale tail of an earlier stream).
-	 */
-	n->sub_total = (u32)((u64)substream->runtime->control->appl_ptr *
-			     n->frame_bytes);
-	n->sub_off = n->played_off = n->buffer_bytes ?
-		n->sub_total % n->buffer_bytes : 0;
-	n->running = false;
 	rc = noah_ctl(n, &p, sizeof(p), sizeof(struct virtio_snd_hdr), &out);
+	if (!rc)
+		n->dev_prepared = true;
 	return rc;
 }
 
@@ -545,11 +555,14 @@ static int noah_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_START);
-		rc = noah_ctl(n, &p, sizeof(p),
-			      sizeof(struct virtio_snd_hdr), &out);
-		if (rc)
-			return rc;
+		if (!n->dev_started) {
+			p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_START);
+			rc = noah_ctl(n, &p, sizeof(p),
+				      sizeof(struct virtio_snd_hdr), &out);
+			if (rc)
+				return rc;
+			n->dev_started = true;
+		}
 		n->running = true;
 		queue_delayed_work(system_power_efficient_wq, &n->drain,
 				   msecs_to_jiffies(NOAH_DRAIN_MS));
@@ -558,17 +571,13 @@ static int noah_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		/*
-		 * May run in interrupt context (underrun stop), so no
-		 * sleeping here: the drain work is cancelled without
-		 * waiting (it returns on !running), and the device
-		 * stop is queued fire-and-forget. The virtqueue is
-		 * FIFO, so a following START still lands after it.
+		 * May run in interrupt context, so no sleeping: just stop
+		 * feeding (the drain work returns on !running). The device
+		 * stream keeps running so what was submitted plays out
+		 * instead of being held for the next start.
 		 */
 		n->running = false;
 		cancel_delayed_work(&n->drain);
-		p.hdr.code = cpu_to_le32(VIRTIO_SND_R_PCM_STOP);
-		noah_ctl_async(n, &p, sizeof(p),
-			       sizeof(struct virtio_snd_hdr));
 		return 0;
 	default:
 		return -EINVAL;
