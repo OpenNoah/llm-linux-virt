@@ -1417,9 +1417,35 @@ static int do_sys_openat2(int dfd, const char __user *filename,
 	return FD_ADD(how->flags, do_file_open(dfd, name, &op));
 }
 
+/*
+ * Vendor-2.6.24 open(2) flag compatibility ("compat26" on the command
+ * line, shared with the /proc/<pid>/status mode in fs/proc/array.c).
+ * 2.6.24 silently ignored open flag bits it did not know, and some vendor
+ * binaries pass stray ones: the Noah libmplayer.so opens its media file
+ * with bit 22 set, which a modern kernel takes as __O_TMPFILE and rejects
+ * (EINVAL without O_DIRECTORY); the player then dereferences the missing
+ * stream. In this mode drop the flags added after 2.6.24 - O_PATH
+ * (2.6.39), __O_TMPFILE (3.11) and O_EMPTYPATH - from the legacy
+ * open/openat/creat syscalls, so they behave as they did on 2.6.24.
+ * openat2(2), which 2.6.24 binaries cannot call, and in-kernel opens are
+ * unaffected.
+ */
+static int open26_compat __ro_after_init;
+
+static int __init open26_compat_setup(char *arg)
+{
+	open26_compat = 1;
+	return 0;	/* let fs/proc/array.c's "compat26" handler see it too */
+}
+__setup("compat26", open26_compat_setup);
+
 int do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 {
-	struct open_how how = build_open_how(flags, mode);
+	struct open_how how;
+
+	if (open26_compat)
+		flags &= ~(O_PATH | __O_TMPFILE | O_EMPTYPATH);
+	how = build_open_how(flags, mode);
 	return do_sys_openat2(dfd, filename, &how);
 }
 
