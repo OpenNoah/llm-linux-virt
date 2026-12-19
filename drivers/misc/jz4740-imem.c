@@ -165,6 +165,26 @@ static const struct proc_ops imem_proc_ops = {
 	.proc_lseek	= default_llseek,
 };
 
+/*
+ * /proc/noah/ipu_addr: the physical address of the IPU frame memory, as
+ * text "0x%08x" (the vendor libAbstractLayer get_ipu_addr_from_proc parses
+ * it; a binary value reads back as 0). Without it the scaler falls back to
+ * its software path, which faults on the eye-exercise movies.
+ */
+static ssize_t ipu_addr_proc_read(struct file *file, char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	char buf[16];
+	int len = scnprintf(buf, sizeof(buf), "0x%08x\n", (u32)imem_base);
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct proc_ops ipu_addr_proc_ops = {
+	.proc_read	= ipu_addr_proc_read,
+	.proc_lseek	= default_llseek,
+};
+
 static int jz4740_imem_probe(struct platform_device *pdev)
 {
 	unsigned long virt;
@@ -173,6 +193,7 @@ static int jz4740_imem_probe(struct platform_device *pdev)
 	virt = __get_free_pages(GFP_KERNEL, IMEM_MAX_ORDER);
 	if (!virt)
 		return -ENOMEM;
+	imem_base = virt_to_phys((void *)virt);
 
 	/*
 	 * /proc/jz normally exists already (arch/mips/kernel/noah-vendor-proc.c
@@ -187,7 +208,16 @@ static int jz4740_imem_probe(struct platform_device *pdev)
 		}
 	}
 
-	imem_base = virt_to_phys((void *)virt);
+	/* /proc/noah: the vendor NP6800 userland's IPU address node */
+	if (!proc_create("noah/ipu_addr", 0444, NULL, &ipu_addr_proc_ops)) {
+		struct proc_dir_entry *dir = proc_mkdir("noah", NULL);
+
+		if (!dir || !proc_create("ipu_addr", 0444, dir,
+					 &ipu_addr_proc_ops)) {
+			dev_warn(&pdev->dev, "no /proc/noah/ipu_addr\n");
+		}
+	}
+
 	dev_info(&pdev->dev, "%lu MiB at %pa reserved for the IPU (/proc/jz/imem)\n",
 		 IMEM_SIZE >> 20, &imem_base);
 	return 0;
