@@ -5,6 +5,7 @@
 # Stripped: modules, PCI, MMC, MTD, wireless, IPv6, netfilter, SMP, debugging.
 # Kept: serial console, virtio-mmio (blk/net), USB host+HID+storage, IPv4 net,
 #       simplefb video, goldfish RTC, virtio sound + OSS emulation, ext2/4 + vfat,
+#       loop + ISO 9660 (the lab apps mount their courseware packages),
 #       CP936 NLS (vendor GBK userspace), HIGHMEM (RAM above 512M via -m: the
 #       32-bit KSEG0 direct map stops at 512M, so >512M needs ZONE_HIGHMEM +
 #       kmap; safe here — NoahVirt reports DS=0/DA=1/DL=3, i.e. a 1KB dcache
@@ -41,6 +42,7 @@ CONFIG_VIRTIO_BLK=y
 # JZ4740 IPU itself through /dev/mem)
 CONFIG_JZ4740_IMEM=y
 CONFIG_SCSI=y
+CONFIG_BLK_DEV_LOOP=y
 CONFIG_BLK_DEV_SD=y
 CONFIG_NETDEVICES=y
 CONFIG_VIRTIO_NET=y
@@ -83,6 +85,8 @@ CONFIG_VIRTIO_MMIO=y
 # CONFIG_IOMMU_SUPPORT is not set
 CONFIG_EXT2_FS=y
 CONFIG_EXT4_FS=y
+CONFIG_ISO9660_FS=y
+CONFIG_JOLIET=y
 CONFIG_VFAT_FS=y
 CONFIG_FAT_DEFAULT_IOCHARSET="cp936"
 CONFIG_TMPFS=y
